@@ -1,0 +1,13 @@
+CREATE TABLE IF NOT EXISTS accounts (
+    id      TEXT PRIMARY KEY,
+    balance BIGINT NOT NULL CHECK (balance >= 0),
+    nonce   BIGINT NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS minted (
+    id     INT PRIMARY KEY DEFAULT 1,
+    total  BIGINT NOT NULL DEFAULT 0,
+    CHECK (id = 1)
+);
+
+INSERT INTO minted (id, total) VALUES (1, 0) ON CONFLICT DO NOTHING;

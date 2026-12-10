@@ -13,10 +13,16 @@ async fn setup() -> Ledger {
         .run(&pool)
         .await
         .expect("migrasi gagal");
-    sqlx::query("TRUNCATE accounts; UPDATE minted SET total = 0 WHERE id = 1;")
+
+    sqlx::query("TRUNCATE accounts")
         .execute(&pool)
         .await
-        .expect("reset gagal");
+        .expect("truncate gagal");
+
+    sqlx::query("UPDATE minted SET total = 0 WHERE id = 1")
+        .execute(&pool)
+        .await
+        .expect("reset minted gagal");
 
     Ledger::new(pool)
 }

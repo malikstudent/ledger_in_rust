@@ -1,29 +1,20 @@
 use std::collections::BTreeMap;
 
+use crate::auth::{verify_tx, AuthError};
+use crate::signatures::SignedTx;
 
-use crate::hashing::compute_tx_id;
-use crate::tx::Tx;
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum AddError {
-    TxIdTidakCocok,
-}
-
-/// Kumpulan transaksi yang menunggu. Disimpan di memori, seperti versi Python.
+/// Kumpulan transaksi yang menunggu. Di memori, seperti versi Python.
 /// BTreeMap dipakai supaya urutan keluarnya selalu sama.
 #[derive(Debug, Default)]
 pub struct Mempool {
-    txs: BTreeMap<String, Tx>,
+    txs: BTreeMap<String, SignedTx>,
 }
 
 impl Mempool {
-    /// Mengembalikan Ok(true) jika transaksi baru masuk, Ok(false) jika sudah ada.
-    /// tx_id dihitung ulang dari isi, dan ditolak jika tidak cocok.
-    pub fn add(&mut self, tx: Tx) -> Result<bool, AddError> {
-        let expected = compute_tx_id(&tx.sender, &tx.receiver, tx.amount, tx.nonce);
-        if expected != tx.tx_id {
-            return Err(AddError::TxIdTidakCocok);
-        }
+    /// Ok(true): transaksi baru masuk. Ok(false): sudah ada. Err: tidak sah.
+    /// Verifikasi dilakukan lebih dulu, sehingga transaksi palsu tidak pernah tercatat.
+    pub fn add(&mut self, tx: SignedTx) -> Result<bool, AuthError> {
+        verify_tx(&tx)?;
         if self.txs.contains_key(&tx.tx_id) {
             return Ok(false);
         }
@@ -31,7 +22,7 @@ impl Mempool {
         Ok(true)
     }
 
-    pub fn all(&self) -> Vec<Tx> {
+    pub fn all(&self) -> Vec<SignedTx> {
         self.txs.values().cloned().collect()
     }
 

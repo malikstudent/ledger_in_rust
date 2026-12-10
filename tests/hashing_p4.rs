@@ -1,4 +1,4 @@
-use ledger_in_rust::hashing::{build_tx, canonical_body, compute_tx_id};
+use ledger_in_rust::hashing::{canonical_body, compute_tx_id};
 
 const SENDER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const RECEIVER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -30,18 +30,7 @@ fn tx_id_deterministik() {
 #[test]
 fn nonce_membedakan_transfer_identik() {
     // Alice kirim 5 ke bob dua kali. Tanpa nonce, dua transaksi ini akan punya tx_id sama.
-    let tx1 = build_tx(SENDER, RECEIVER, 5, 1);
-    let tx2 = build_tx(SENDER, RECEIVER, 5, 2);
-    assert_ne!(tx1.tx_id, tx2.tx_id);
-}
-
-#[test]
-fn build_tx_tx_id_sama_dengan_compute_tx_id() {
-    let tx = build_tx(SENDER, RECEIVER, 5, 1);
-    assert_eq!(tx.tx_id, compute_tx_id(SENDER, RECEIVER, 5, 1));
-    assert_eq!(tx.sender, SENDER);
-    assert_eq!(tx.amount, 5);
-    assert_eq!(tx.nonce, 1);
+    assert_ne!(compute_tx_id(SENDER, RECEIVER, 5, 1), compute_tx_id(SENDER, RECEIVER, 5, 2));
 }
 
 #[test]

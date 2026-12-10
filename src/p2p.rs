@@ -9,8 +9,9 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::mempool::{AddError, Mempool};
-use crate::tx::Tx;
+use crate::auth::AuthError;
+use crate::mempool::Mempool;
+use crate::signatures::SignedTx;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
@@ -19,12 +20,12 @@ const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 const DUPLICATE_RECONNECT_DELAY: Duration = Duration::from_secs(10);
 
 /// Pesan di jaringan. Satu objek JSON per baris, dengan field "type" sebagai penanda.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "UPPERCASE")]
 pub enum Message {
     Hello { node_id: String, version: u32 },
-    Sync { txs: Vec<Tx> },
-    Tx { tx: Tx },
+    Sync { txs: Vec<SignedTx> },
+    Tx { tx: SignedTx },
     Ping,
     Pong,
 }
@@ -78,8 +79,8 @@ impl Node {
         self.conns.lock().unwrap().keys().cloned().collect()
     }
 
-    /// Transaksi dari klien lokal. Masuk mempool, lalu disebarkan ke semua peer.
-    pub fn submit(&self, tx: Tx) -> Result<bool, AddError> {
+    /// Transaksi dari klien lokal. Diverifikasi, masuk mempool, lalu disebarkan ke semua peer.
+    pub fn submit(&self, tx: SignedTx) -> Result<bool, AuthError> {
         let added = self.mempool.lock().unwrap().add(tx.clone())?;
         if added {
             self.broadcast(Message::Tx { tx }, None);
@@ -247,9 +248,8 @@ impl Node {
         }
     }
 
-    /// Gossip: teruskan ke peer lain hanya jika transaksinya baru.
-    /// Pengirim tidak menerima kembali, dan transaksi yang sudah ada tidak diteruskan lagi.
-    fn receive_tx(&self, from: &str, tx: Tx) {
+    /// Gossip: transaksi yang tidak sah dibuang. Yang baru diteruskan ke peer lain, kecuali pengirimnya.
+    fn receive_tx(&self, from: &str, tx: SignedTx) {
         let added = self.mempool.lock().unwrap().add(tx.clone());
         if let Ok(true) = added {
             self.broadcast(Message::Tx { tx }, Some(from));
@@ -266,7 +266,7 @@ impl Node {
         }
     }
 
-    fn mempool_all(&self) -> Vec<Tx> {
+    fn mempool_all(&self) -> Vec<SignedTx> {
         self.mempool.lock().unwrap().all()
     }
 }

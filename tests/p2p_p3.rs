@@ -1,22 +1,19 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use ledger_in_rust::hashing::compute_tx_id;
-use ledger_in_rust::mempool::{AddError, Mempool};
-use ledger_in_rust::tx::Tx;
+use ledger_in_rust::auth::{create_signed_tx, AuthError};
+use ledger_in_rust::mempool::Mempool;
 use ledger_in_rust::p2p::Node;
+use ledger_in_rust::signatures::SignedTx;
 use tokio::net::TcpListener;
 
-fn tx(nonce: u64) -> Tx {
-    let sender = "a".repeat(40);
-    let receiver = "b".repeat(40);
-    Tx {
-        tx_id: compute_tx_id(&sender, &receiver, 5, nonce),
-        sender,
-        receiver,
-        amount: 5,
-        nonce,
-    }
+/// Kunci uji. Hanya untuk tes, jangan pernah dipakai untuk dana sungguhan.
+fn priv_hex() -> String {
+    "01".repeat(32)
+}
+
+fn tx(nonce: u64) -> SignedTx {
+    create_signed_tx("ed25519", &priv_hex(), &"b".repeat(40), 5, nonce).unwrap()
 }
 
 /// Membuat node dan listener di port kosong. Alamat dikembalikan untuk dipakai sebagai peer.
@@ -38,14 +35,18 @@ async fn wait_until(cond: impl Fn() -> bool) {
 }
 
 #[test]
-fn mempool_tolak_tx_id_palsu_dan_duplikat() {
+fn mempool_tolak_tx_palsu_duplikat_dan_tanda_tangan_rusak() {
     let mut mp = Mempool::default();
     assert_eq!(mp.add(tx(1)), Ok(true));
     assert_eq!(mp.add(tx(1)), Ok(false));
 
     let mut palsu = tx(2);
     palsu.amount = 6; // isi diubah, tx_id tetap
-    assert_eq!(mp.add(palsu), Err(AddError::TxIdTidakCocok));
+    assert_eq!(mp.add(palsu), Err(AuthError::TxIdTidakCocok));
+
+    let mut rusak = tx(3);
+    rusak.signature = "00".repeat(64);
+    assert_eq!(mp.add(rusak), Err(AuthError::TandaTanganTidakValid));
 
     assert_eq!(mp.len(), 1);
 }

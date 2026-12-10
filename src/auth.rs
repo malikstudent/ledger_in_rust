@@ -35,6 +35,31 @@ impl From<SigError> for AuthError {
     }
 }
 
+/// Dijalankan di sisi klien (wallet). Kunci privat tidak pernah dikirim ke node.
+pub fn create_signed_tx(
+    scheme_name: &str,
+    private_hex: &str,
+    receiver: &str,
+    amount: i64,
+    nonce: u64,
+) -> Result<SignedTx, AuthError> {
+    let scheme = get_scheme(scheme_name)?;
+    let public_key = scheme.public_key_from_private(private_hex)?;
+    let sender = scheme.address(&public_key)?;
+    let msg = signing_message(&sender, receiver, amount, nonce);
+    let signature = scheme.sign(private_hex, &msg)?;
+    Ok(SignedTx {
+        tx_id: compute_tx_id(&sender, receiver, amount, nonce),
+        sender,
+        receiver: receiver.to_string(),
+        amount,
+        nonce,
+        scheme: scheme_name.to_string(),
+        public_key,
+        signature,
+    })
+}
+
 /// Urutan pemeriksaan sama dengan verify_tx di Python:
 /// 1. skema dikenal, 2. sender = alamat dari public_key, 3. tx_id cocok, 4. tanda tangan valid.
 pub fn verify_tx(tx: &SignedTx) -> Result<(), AuthError> {

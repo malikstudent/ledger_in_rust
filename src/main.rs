@@ -7,9 +7,8 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use ledger_in_rust::mempool::AddError;
-use ledger_in_rust::tx::Tx;
 use ledger_in_rust::p2p::Node;
+use ledger_in_rust::signatures::SignedTx;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 
@@ -27,7 +26,6 @@ async fn main() {
 
     let node = Arc::new(Node::new(&node_id));
 
-    // Listener P2P: 0.0.0.0 agar node bisa diakses dari jaringan Docker.
     let p2p_listener = TcpListener::bind(format!("0.0.0.0:{p2p_port}"))
         .await
         .expect("bind P2P gagal");
@@ -64,17 +62,11 @@ async fn peers_handler(State(node): State<Arc<Node>>) -> Json<Value> {
     Json(json!({ "node": node.node_id(), "connected": connected }))
 }
 
-async fn submit(
-    State(node): State<Arc<Node>>,
-    Json(tx): Json<Tx>,
-) -> (StatusCode, Json<Value>) {
+async fn submit(State(node): State<Arc<Node>>, Json(tx): Json<SignedTx>) -> (StatusCode, Json<Value>) {
     let tx_id = tx.tx_id.clone();
     match node.submit(tx) {
         Ok(true) => (StatusCode::ACCEPTED, Json(json!({ "tx_id": tx_id, "status": "pending" }))),
         Ok(false) => (StatusCode::OK, Json(json!({ "tx_id": tx_id, "status": "already_known" }))),
-        Err(AddError::TxIdTidakCocok) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "detail": "tx_id tidak cocok dengan isi transaksi" })),
-        ),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "detail": e.to_string() }))),
     }
 }

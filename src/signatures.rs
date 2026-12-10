@@ -1,7 +1,6 @@
 use ed25519_dalek::{Signer, SigningKey as EdSigningKey, Verifier, VerifyingKey as EdVerifyingKey};
 use k256::ecdsa::signature::hazmat::{PrehashSigner, PrehashVerifier};
 use k256::ecdsa::{Signature, SigningKey, VerifyingKey};
-use k256::elliptic_curve::sec1::ToEncodedPoint;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 

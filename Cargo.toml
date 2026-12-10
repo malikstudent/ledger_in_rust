@@ -19,3 +19,5 @@ sqlx = { version = "0.8", default-features = false, features = [
 axum = "0.7"
 ed25519-dalek = "2"
 k256 = { version = "0.13", features = ["ecdsa"] }
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

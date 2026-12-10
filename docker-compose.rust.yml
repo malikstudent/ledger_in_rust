@@ -1,0 +1,36 @@
+services:
+  rs1:
+    build: .
+    environment:
+      NODE_ID: rs1
+      P2P_PORT: "6000"
+      HTTP_PORT: "8000"
+      PEERS: rs2:6000,rs3:6000
+    ports:
+      - "127.0.0.1:8201:8000"
+    networks: [rustnet]
+
+  rs2:
+    build: .
+    environment:
+      NODE_ID: rs2
+      P2P_PORT: "6000"
+      HTTP_PORT: "8000"
+      PEERS: rs1:6000,rs3:6000
+    ports:
+      - "127.0.0.1:8202:8000"
+    networks: [rustnet]
+
+  rs3:
+    build: .
+    environment:
+      NODE_ID: rs3
+      P2P_PORT: "6000"
+      HTTP_PORT: "8000"
+      PEERS: rs1:6000,rs2:6000
+    ports:
+      - "127.0.0.1:8203:8000"
+    networks: [rustnet]
+
+networks:
+  rustnet:

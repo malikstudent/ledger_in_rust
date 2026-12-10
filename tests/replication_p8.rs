@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use ledger_in_rust::auth::create_signed_tx;
 use ledger_in_rust::chain::ChainError;
+use ledger_in_rust::consensus::Authority;
 use ledger_in_rust::ledger::Ledger;
 use ledger_in_rust::p2p::Node;
 use ledger_in_rust::replication::SyncError;
@@ -29,14 +30,20 @@ const MALIK: u8 = 1;
 const KILAM: u8 = 2;
 const ALICE: u8 = 3;
 
-/// Node dengan database sendiri. Genesis yang sama di setiap node. Blok berisi 2 transaksi.
+/// Semua node memakai satu validator: rs1. Hanya rs1 yang membuat blok.
+/// Node lain menerima dan memvalidasi blok tersebut.
+fn authority() -> Authority {
+    Authority::new(vec!["rs1".into()])
+}
+
+/// Node dengan database sendiri, genesis yang sama, dan blok berisi 2 transaksi.
 async fn node_baru(id: &str, nama_db: &str) -> Arc<Node> {
     let pool = common::pool_db(nama_db, 5).await;
     let l = Ledger::new(pool);
     l.create_account(&alamat(MALIK), 1000).await.unwrap();
     l.create_account(&alamat(KILAM), 0).await.unwrap();
     l.create_account(&alamat(ALICE), 0).await.unwrap();
-    Arc::new(Node::with_block_size(id, l, 2))
+    Arc::new(Node::with_config(id, l, 2, authority()))
 }
 
 /// Empat transfer malik ke kilam, nonce 1 sampai 4. Terbentuk dua blok.
@@ -81,9 +88,7 @@ async fn digest_keadaan_berbeda_sebelum_dan_sama_sesudah_sinkron() {
     let n2 = node_baru("rs2", "ledger_test_rs_n2").await;
     jalankan_empat_tx(&n1).await;
 
-    let sebelum_n1 = n1.state_digest().await.unwrap();
-    let sebelum_n2 = n2.state_digest().await.unwrap();
-    assert_ne!(sebelum_n1, sebelum_n2);
+    assert_ne!(n1.state_digest().await.unwrap(), n2.state_digest().await.unwrap());
 
     n2.sync_from(n1.chain().blocks().to_vec()).await.unwrap();
 
@@ -120,17 +125,20 @@ async fn rantai_rusak_ditolak_tanpa_perubahan() {
     assert_eq!(n2.ledger().get_balance(&alamat(KILAM)).await.unwrap(), Some(0));
 }
 
+/// Equivocation: validator yang sama (rs1) membuat dua blok berbeda pada index yang sama,
+/// di dua salinan database. Ini satu-satunya bentuk fork yang mungkin di PoA giliran tetap.
 #[tokio::test]
 async fn fork_ditolak_tanpa_perubahan() {
     let _g = common::lock_db();
     let n1 = node_baru("rs1", "ledger_test_rs_n1").await;
-    let n2 = node_baru("rs2", "ledger_test_rs_n2").await;
+    let n2 = node_baru("rs1", "ledger_test_rs_n2").await;
     jalankan_empat_tx(&n1).await;
 
-    // n2 mengeksekusi transaksi lain sehingga blok pertamanya berbeda.
+    // n2 juga dikendalikan rs1, tetapi mengeksekusi transaksi lain sehingga blok 1-nya berbeda.
     n2.submit(tx(MALIK, &alamat(ALICE), 5, 1)).await.unwrap();
     n2.submit(tx(MALIK, &alamat(ALICE), 5, 2)).await.unwrap();
     n2.process().await;
+    assert_eq!(n2.chain().len(), 2);
 
     let err = n2.sync_from(n1.chain().blocks().to_vec()).await.unwrap_err();
     assert_eq!(err, SyncError::Fork { index: 1 });
@@ -144,7 +152,6 @@ async fn mempool_usang_dibersihkan_setelah_sinkron() {
     let n1 = node_baru("rs1", "ledger_test_rs_n1").await;
     let n2 = node_baru("rs2", "ledger_test_rs_n2").await;
 
-    // n2 menerima nonce 1 lewat mempool, tetapi belum mengeksekusinya.
     n2.submit(tx(MALIK, &alamat(KILAM), 10, 1)).await.unwrap();
     assert_eq!(n2.mempool_len(), 1);
 

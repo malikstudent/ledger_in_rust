@@ -10,9 +10,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::auth::verify_tx;
-use crate::chain::Chain;
+use crate::chain::{Block, Chain};
 use crate::ledger::Ledger;
 use crate::mempool::{AdmissionError, Mempool};
+use crate::replication::{digest_keadaan, sinkronkan, SyncError};
 use crate::signatures::SignedTx;
 
 /// Jumlah transaksi per blok jika BLOCK_SIZE tidak diatur.
@@ -30,11 +31,12 @@ pub enum Message {
     Hello { node_id: String, version: u32 },
     Sync { txs: Vec<SignedTx> },
     Tx { tx: SignedTx },
+    ChainReq,
+    Chain { blocks: Vec<Block> },
     Ping,
     Pong,
 }
 
-/// Hasil satu koneksi, dipakai untuk memilih jeda sebelum dial ulang.
 #[derive(Debug, PartialEq)]
 enum Outcome {
     Closed,
@@ -42,22 +44,18 @@ enum Outcome {
     Rejected,
 }
 
-/// Koneksi yang sedang aktif ke satu peer.
 struct Conn {
     id: u64,
     tx: mpsc::UnboundedSender<Message>,
-    // Mengirim () ke sini akan menghentikan koneksi ini dari luar.
     kill: oneshot::Sender<()>,
 }
 
-/// Transaksi yang gagal dieksekusi, beserta alasannya.
 #[derive(Debug, Serialize)]
 pub struct Rejected {
     pub tx_id: String,
     pub reason: String,
 }
 
-/// Hasil satu kali `process`. Dikirim sebagai JSON ke klien.
 #[derive(Debug, Default, Serialize)]
 pub struct ProcessReport {
     pub executed: Vec<String>,
@@ -103,12 +101,10 @@ impl Node {
         &self.ledger
     }
 
-    /// Salinan rantai saat ini.
     pub fn chain(&self) -> Chain {
         self.chain.lock().unwrap().clone()
     }
 
-    /// Jumlah transaksi tereksekusi yang belum membentuk blok.
     pub fn pending_block_len(&self) -> usize {
         self.pending.lock().unwrap().len()
     }
@@ -129,6 +125,17 @@ impl Node {
         self.mempool.lock().unwrap().all()
     }
 
+    /// Sidik jari keadaan node ini: saldo, nonce, dan hash blok terakhir.
+    pub async fn state_digest(&self) -> Result<String, sqlx::Error> {
+        let tip = self
+            .chain()
+            .blocks()
+            .last()
+            .map(|b| b.hash.clone())
+            .unwrap_or_default();
+        digest_keadaan(&self.ledger, &tip).await
+    }
+
     /// Transaksi dari klien lokal. Lolos admission, lalu disebarkan ke semua peer.
     pub async fn submit(&self, tx: SignedTx) -> Result<bool, AdmissionError> {
         let added = self.admit_tx(tx.clone()).await?;
@@ -138,8 +145,6 @@ impl Node {
         Ok(added)
     }
 
-    /// Verifikasi, baca keadaan database, lalu admission di mempool.
-    /// Database dibaca sebelum mempool dikunci, sehingga tidak ada kunci yang ditahan melewati .await.
     async fn admit_tx(&self, tx: SignedTx) -> Result<bool, AdmissionError> {
         verify_tx(&tx)?;
 
@@ -163,7 +168,6 @@ impl Node {
     }
 
     /// Mencatat transaksi tereksekusi ke buffer. Saat buffer penuh, blok dibentuk.
-    /// Kunci buffer dan rantai tidak pernah ditahan bersamaan.
     fn record_block(&self, tx: SignedTx) {
         let siap = {
             let mut pending = self.pending.lock().unwrap();
@@ -179,8 +183,39 @@ impl Node {
         }
     }
 
+    /// Menerapkan rantai dari node lain. Ledger dan rantai hanya berubah jika semua pemeriksaan lolos.
+    /// Ok(true): rantai diperbarui. Ok(false): kandidat tidak lebih panjang, diabaikan.
+    pub async fn sync_from(&self, blocks: Vec<Block>) -> Result<bool, SyncError> {
+        let local = self.chain();
+        let pending_len = self.pending_block_len();
+        match sinkronkan(&self.ledger, &local, pending_len, blocks).await? {
+            None => Ok(false),
+            Some(baru) => {
+                *self.chain.lock().unwrap() = baru;
+                self.bersihkan_mempool().await;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Membuang transaksi di mempool yang nonce-nya sudah tercakup database.
+    async fn bersihkan_mempool(&self) {
+        let mut usang = Vec::new();
+        for tx in self.mempool_all() {
+            if let Ok(Some(state)) = self.ledger.get_account(&tx.sender).await {
+                let nonce = i64::try_from(tx.nonce).unwrap_or(i64::MAX);
+                if nonce <= state.nonce {
+                    usang.push(tx.tx_id);
+                }
+            }
+        }
+        let mut mp = self.mempool.lock().unwrap();
+        for id in usang {
+            mp.remove(&id);
+        }
+    }
+
     /// Processor: mengeksekusi transaksi tertunda sesuai urutan nonce per pengirim.
-    /// Aturan sama dengan Python: nonce usang dibuang, celah ditahan, eksekusi gagal dilaporkan.
     pub async fn process(&self) -> ProcessReport {
         let mut report = ProcessReport::default();
 
@@ -189,7 +224,6 @@ impl Node {
             let mut kandidat = self.mempool_all();
             kandidat.sort_by(|a, b| (a.sender.as_str(), a.nonce).cmp(&(b.sender.as_str(), b.nonce)));
 
-            // Pengirim yang sedang menunggu celah atau sudah gagal, dilewati sampai putaran berikutnya.
             let mut tertahan: HashSet<String> = HashSet::new();
 
             for tx in kandidat {
@@ -245,8 +279,6 @@ impl Node {
         report
     }
 
-    /// Mulai melayani koneksi masuk dan terus mencoba terhubung ke semua peer.
-    /// Fungsi ini langsung kembali. Pekerjaannya berjalan di background task.
     pub async fn run(self: Arc<Self>, listener: TcpListener, peers: Vec<String>) {
         let acceptor = self.clone();
         tokio::spawn(async move {
@@ -271,7 +303,6 @@ impl Node {
         }
     }
 
-    /// Terus mencoba terhubung. Jika koneksi putus, tunggu sebelum mencoba lagi.
     async fn dial_loop(self: Arc<Self>, addr: String) {
         loop {
             let delay = match TcpStream::connect(&addr).await {
@@ -285,7 +316,6 @@ impl Node {
         }
     }
 
-    /// Melayani satu koneksi: HELLO, daftar slot, SYNC, lalu membaca pesan sampai putus.
     async fn run_connection(self: Arc<Self>, stream: TcpStream, outbound: bool) -> Outcome {
         let (rd, mut wr) = stream.into_split();
         let mut reader = BufReader::new(rd);
@@ -315,7 +345,6 @@ impl Node {
             return Outcome::Duplicate;
         }
 
-        // Penulis: satu task yang menulis semua pesan keluar, sesuai urutan masuk channel.
         let writer = tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
                 if write_msg(&mut wr, &msg).await.is_err() {
@@ -324,11 +353,10 @@ impl Node {
             }
         });
 
-        // Heartbeat: kirim PING berkala lewat channel yang sama.
         let hb_tx = tx.clone();
         let heartbeat = tokio::spawn(async move {
             let mut tick = tokio::time::interval(HEARTBEAT_INTERVAL);
-            tick.tick().await; // tick pertama langsung menyala, dilewati
+            tick.tick().await;
             loop {
                 tick.tick().await;
                 if hb_tx.send(Message::Ping).is_err() {
@@ -337,10 +365,11 @@ impl Node {
             }
         });
 
-        // Peer baru langsung menerima seluruh mempool kita.
         let _ = tx.send(Message::Sync {
             txs: self.mempool_all(),
         });
+        // Minta rantai peer. Peer yang tertinggal akan menerima rantai yang lebih panjang.
+        let _ = tx.send(Message::ChainReq);
 
         let outcome = loop {
             tokio::select! {
@@ -358,8 +387,6 @@ impl Node {
         outcome
     }
 
-    /// Aturan tie-break: koneksi yang dibuka node dengan node_id lebih kecil yang dipertahankan.
-    /// Kedua sisi memakai aturan yang sama, sehingga memilih koneksi yang sama.
     fn take_slot(
         &self,
         peer: &str,
@@ -382,7 +409,6 @@ impl Node {
         true
     }
 
-    /// Hapus slot hanya jika masih milik koneksi ini.
     fn remove_slot(&self, peer: &str, id: u64) {
         let mut conns = self.conns.lock().unwrap();
         if conns.get(peer).map(|c| c.id) == Some(id) {
@@ -398,6 +424,15 @@ impl Node {
                     self.receive_tx(peer, tx).await;
                 }
             }
+            Message::ChainReq => {
+                let blocks = self.chain().blocks().to_vec();
+                let _ = out.send(Message::Chain { blocks });
+            }
+            Message::Chain { blocks } => {
+                if let Err(e) = self.sync_from(blocks).await {
+                    eprintln!("[{}] rantai dari {peer} ditolak: {e}", self.node_id);
+                }
+            }
             Message::Ping => {
                 let _ = out.send(Message::Pong);
             }
@@ -405,7 +440,6 @@ impl Node {
         }
     }
 
-    /// Gossip: transaksi yang tidak lolos admission dibuang. Yang baru diteruskan ke peer lain, kecuali pengirimnya.
     async fn receive_tx(&self, from: &str, tx: SignedTx) {
         if let Ok(true) = self.admit_tx(tx.clone()).await {
             self.broadcast(Message::Tx { tx }, Some(from));
@@ -429,7 +463,6 @@ async fn write_msg(wr: &mut OwnedWriteHalf, msg: &Message) -> std::io::Result<()
     wr.write_all(&line).await
 }
 
-/// Membaca satu baris JSON. None berarti koneksi putus, timeout, atau format rusak.
 async fn read_msg(reader: &mut BufReader<OwnedReadHalf>) -> Option<Message> {
     let mut line = String::new();
     let n = tokio::time::timeout(HEARTBEAT_TIMEOUT, reader.read_line(&mut line))

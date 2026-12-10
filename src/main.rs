@@ -42,11 +42,7 @@ async fn main() {
         .await
         .expect("migrasi gagal");
 
-    let node = Arc::new(Node::with_block_size(
-        &node_id,
-        Ledger::new(pool),
-        block_size,
-    ));
+    let node = Arc::new(Node::with_block_size(&node_id, Ledger::new(pool), block_size));
 
     let p2p_listener = TcpListener::bind(format!("0.0.0.0:{p2p_port}"))
         .await
@@ -58,6 +54,7 @@ async fn main() {
         .route("/mempool", get(mempool))
         .route("/peers", get(peers_handler))
         .route("/chain", get(chain))
+        .route("/state", get(state))
         .route("/tx/submit", post(submit))
         .route("/tx/process", post(process))
         .with_state(node);
@@ -94,6 +91,28 @@ async fn chain(State(node): State<Arc<Node>>) -> Json<Value> {
         "blocks": c.blocks(),
         "valid": c.validate().is_ok(),
     }))
+}
+
+async fn state(State(node): State<Arc<Node>>) -> (StatusCode, Json<Value>) {
+    match node.state_digest().await {
+        Ok(digest) => {
+            let c = node.chain();
+            let tip = c.blocks().last().map(|b| b.hash.clone());
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "node": node.node_id(),
+                    "length": c.len(),
+                    "tip": tip,
+                    "digest": digest,
+                })),
+            )
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "detail": e.to_string() })),
+        ),
+    }
 }
 
 async fn submit(

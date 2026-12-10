@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod chain;
+pub mod consensus;
 pub mod hashing;
 pub mod ledger;
 pub mod mempool;

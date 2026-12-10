@@ -11,12 +11,12 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::auth::verify_tx;
 use crate::chain::{Block, Chain};
+use crate::consensus::Authority;
 use crate::ledger::Ledger;
 use crate::mempool::{AdmissionError, Mempool};
 use crate::replication::{digest_keadaan, sinkronkan, SyncError};
 use crate::signatures::SignedTx;
 
-/// Jumlah transaksi per blok jika BLOCK_SIZE tidak diatur.
 pub const DEFAULT_BLOCK_SIZE: usize = 5;
 pub const PROTOCOL_VERSION: u32 = 1;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
@@ -24,7 +24,6 @@ const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 const DUPLICATE_RECONNECT_DELAY: Duration = Duration::from_secs(10);
 
-/// Pesan di jaringan. Satu objek JSON per baris, dengan field "type" sebagai penanda.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "UPPERCASE")]
 pub enum Message {
@@ -68,6 +67,7 @@ pub struct Node {
     node_id: String,
     ledger: Ledger,
     block_size: usize,
+    authority: Authority,
     chain: Mutex<Chain>,
     pending: Mutex<Vec<SignedTx>>,
     mempool: Mutex<Mempool>,
@@ -77,14 +77,19 @@ pub struct Node {
 
 impl Node {
     pub fn new(node_id: &str, ledger: Ledger) -> Self {
-        Self::with_block_size(node_id, ledger, DEFAULT_BLOCK_SIZE)
+        Self::with_config(node_id, ledger, DEFAULT_BLOCK_SIZE, Authority::new(vec![node_id.to_string()]))
     }
 
     pub fn with_block_size(node_id: &str, ledger: Ledger, block_size: usize) -> Self {
+        Self::with_config(node_id, ledger, block_size, Authority::new(vec![node_id.to_string()]))
+    }
+
+    pub fn with_config(node_id: &str, ledger: Ledger, block_size: usize, authority: Authority) -> Self {
         Node {
             node_id: node_id.to_string(),
             ledger,
             block_size,
+            authority,
             chain: Mutex::new(Chain::new()),
             pending: Mutex::new(Vec::new()),
             mempool: Mutex::new(Mempool::default()),
@@ -99,6 +104,10 @@ impl Node {
 
     pub fn ledger(&self) -> &Ledger {
         &self.ledger
+    }
+
+    pub fn authority(&self) -> &Authority {
+        &self.authority
     }
 
     pub fn chain(&self) -> Chain {
@@ -125,7 +134,6 @@ impl Node {
         self.mempool.lock().unwrap().all()
     }
 
-    /// Sidik jari keadaan node ini: saldo, nonce, dan hash blok terakhir.
     pub async fn state_digest(&self) -> Result<String, sqlx::Error> {
         let tip = self
             .chain()
@@ -136,7 +144,6 @@ impl Node {
         digest_keadaan(&self.ledger, &tip).await
     }
 
-    /// Transaksi dari klien lokal. Lolos admission, lalu disebarkan ke semua peer.
     pub async fn submit(&self, tx: SignedTx) -> Result<bool, AdmissionError> {
         let added = self.admit_tx(tx.clone()).await?;
         if added {
@@ -167,28 +174,33 @@ impl Node {
         self.mempool.lock().unwrap().admit(tx, pengirim)
     }
 
-    /// Mencatat transaksi tereksekusi ke buffer. Saat buffer penuh, blok dibentuk.
+    /// Mencatat transaksi tereksekusi. Blok dibuat hanya jika node ini validator
+    /// dengan giliran untuk index blok berikutnya. Kunci tidak pernah ditahan bersamaan.
     fn record_block(&self, tx: SignedTx) {
         let siap = {
             let mut pending = self.pending.lock().unwrap();
             pending.push(tx);
-            if pending.len() >= self.block_size {
-                Some(std::mem::take(&mut *pending))
-            } else {
-                None
-            }
+            pending.len() >= self.block_size
         };
-        if let Some(txs) = siap {
-            self.chain.lock().unwrap().append(txs);
+        if !siap {
+            return;
         }
+
+        let index_berikut = self.chain.lock().unwrap().len() as u64;
+        if self.authority.proposer_for(index_berikut) != self.node_id {
+            // Bukan gilirannya. Buffer tetap utuh sampai node ini mendapat giliran.
+            return;
+        }
+
+        let txs = std::mem::take(&mut *self.pending.lock().unwrap());
+        self.chain.lock().unwrap().append_by(&self.node_id, txs);
     }
 
     /// Menerapkan rantai dari node lain. Ledger dan rantai hanya berubah jika semua pemeriksaan lolos.
-    /// Ok(true): rantai diperbarui. Ok(false): kandidat tidak lebih panjang, diabaikan.
     pub async fn sync_from(&self, blocks: Vec<Block>) -> Result<bool, SyncError> {
         let local = self.chain();
         let pending_len = self.pending_block_len();
-        match sinkronkan(&self.ledger, &local, pending_len, blocks).await? {
+        match sinkronkan(&self.ledger, &self.authority, &local, pending_len, blocks).await? {
             None => Ok(false),
             Some(baru) => {
                 *self.chain.lock().unwrap() = baru;
@@ -198,7 +210,6 @@ impl Node {
         }
     }
 
-    /// Membuang transaksi di mempool yang nonce-nya sudah tercakup database.
     async fn bersihkan_mempool(&self) {
         let mut usang = Vec::new();
         for tx in self.mempool_all() {
@@ -215,7 +226,6 @@ impl Node {
         }
     }
 
-    /// Processor: mengeksekusi transaksi tertunda sesuai urutan nonce per pengirim.
     pub async fn process(&self) -> ProcessReport {
         let mut report = ProcessReport::default();
 
@@ -368,7 +378,6 @@ impl Node {
         let _ = tx.send(Message::Sync {
             txs: self.mempool_all(),
         });
-        // Minta rantai peer. Peer yang tertinggal akan menerima rantai yang lebih panjang.
         let _ = tx.send(Message::ChainReq);
 
         let outcome = loop {

@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 
 use crate::auth::verify_tx;
 use crate::chain::{Block, Chain, ChainError};
+use crate::consensus::Authority;
 use crate::ledger::Ledger;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -47,7 +48,6 @@ struct AccountRow {
 }
 
 /// Sidik jari keadaan: semua akun plus hash blok terakhir.
-/// Dua node yang sudah konvergen menghasilkan digest yang sama.
 pub async fn digest_keadaan(ledger: &Ledger, tip: &str) -> Result<String, sqlx::Error> {
     let akun: Vec<AccountRow> = ledger
         .list_accounts()
@@ -61,18 +61,19 @@ pub async fn digest_keadaan(ledger: &Ledger, tip: &str) -> Result<String, sqlx::
 }
 
 /// Menerapkan rantai kandidat ke ledger lokal.
-/// Mengembalikan rantai baru jika kandidat valid, lebih panjang, dan lanjutan dari rantai lokal.
-/// Ok(None) jika kandidat tidak lebih panjang. Tanda tangan diperiksa sebelum ledger disentuh.
+/// Semua pemeriksaan (tautan, hash, giliran, fork, tanda tangan) dilakukan sebelum ledger disentuh.
+/// Ok(None): kandidat tidak lebih panjang (finality, diabaikan).
 pub async fn sinkronkan(
     ledger: &Ledger,
+    auth: &Authority,
     local: &Chain,
     pending_len: usize,
     blocks: Vec<Block>,
 ) -> Result<Option<Chain>, SyncError> {
     let cand = Chain::from_blocks(blocks);
-    cand.validate().map_err(SyncError::Rantai)?;
+    cand.validate_with(auth).map_err(SyncError::Rantai)?;
 
-    if cand.len() <= local.len() {
+    if !Authority::boleh_ganti(local, &cand) {
         return Ok(None);
     }
     if pending_len > 0 {

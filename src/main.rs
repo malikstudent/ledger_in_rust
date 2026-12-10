@@ -7,6 +7,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use ledger_in_rust::consensus::Authority;
 use ledger_in_rust::ledger::Ledger;
 use ledger_in_rust::mempool::AdmissionError;
 use ledger_in_rust::p2p::Node;
@@ -25,6 +26,10 @@ async fn main() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(5);
+    let authority = match env::var("VALIDATORS") {
+        Ok(raw) if !raw.trim().is_empty() => Authority::from_env_str(&raw),
+        _ => Authority::new(vec![node_id.clone()]),
+    };
     let peers: Vec<String> = env::var("PEERS")
         .unwrap_or_default()
         .split(',')
@@ -42,7 +47,12 @@ async fn main() {
         .await
         .expect("migrasi gagal");
 
-    let node = Arc::new(Node::with_block_size(&node_id, Ledger::new(pool), block_size));
+    let node = Arc::new(Node::with_config(
+        &node_id,
+        Ledger::new(pool),
+        block_size,
+        authority,
+    ));
 
     let p2p_listener = TcpListener::bind(format!("0.0.0.0:{p2p_port}"))
         .await
@@ -89,7 +99,7 @@ async fn chain(State(node): State<Arc<Node>>) -> Json<Value> {
         "node": node.node_id(),
         "length": c.len(),
         "blocks": c.blocks(),
-        "valid": c.validate().is_ok(),
+        "valid": c.validate_with(node.authority()).is_ok(),
     }))
 }
 

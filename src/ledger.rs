@@ -49,6 +49,13 @@ impl From<sqlx::Error> for ExecError {
     }
 }
 
+/// Keadaan akun untuk admission dan processor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountState {
+    pub saldo: i64,
+    pub nonce: i64,
+}
+
 pub struct Ledger {
     pool: PgPool,
 }
@@ -199,6 +206,21 @@ impl Ledger {
 
         db.commit().await?;
         Ok(())
+    }
+
+    /// Saldo dan nonce akun dalam satu query. None jika akun tidak ada.
+    pub async fn get_account(&self, id: &str) -> Result<Option<AccountState>, sqlx::Error> {
+        let row: Option<(i64, i64)> =
+            sqlx::query_as("SELECT balance, nonce FROM accounts WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map(|(saldo, nonce)| AccountState { saldo, nonce }))
+    }
+
+    /// Akses pool, dipakai tes untuk memodifikasi data secara langsung.
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
     }
 
     /// Mengembalikan (total saldo semua akun, total minted) dalam satu statement.

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -9,8 +9,9 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::auth::AuthError;
-use crate::mempool::Mempool;
+use crate::auth::verify_tx;
+use crate::ledger::Ledger;
+use crate::mempool::{AdmissionError, Mempool};
 use crate::signatures::SignedTx;
 
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -46,17 +47,35 @@ struct Conn {
     kill: oneshot::Sender<()>,
 }
 
+/// Transaksi yang gagal dieksekusi, beserta alasannya.
+#[derive(Debug, Serialize)]
+pub struct Rejected {
+    pub tx_id: String,
+    pub reason: String,
+}
+
+/// Hasil satu kali `process`. Field ini juga dikirim sebagai JSON ke klien.
+#[derive(Debug, Default, Serialize)]
+pub struct ProcessReport {
+    pub executed: Vec<String>,
+    pub dibuang: Vec<String>,
+    pub ditolak: Vec<Rejected>,
+    pub menunggu: Vec<String>,
+}
+
 pub struct Node {
     node_id: String,
+    ledger: Ledger,
     mempool: Mutex<Mempool>,
     conns: Mutex<HashMap<String, Conn>>,
     next_id: AtomicU64,
 }
 
 impl Node {
-    pub fn new(node_id: &str) -> Self {
+    pub fn new(node_id: &str, ledger: Ledger) -> Self {
         Node {
             node_id: node_id.to_string(),
+            ledger,
             mempool: Mutex::new(Mempool::default()),
             conns: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
@@ -65,6 +84,10 @@ impl Node {
 
     pub fn node_id(&self) -> &str {
         &self.node_id
+    }
+
+    pub fn ledger(&self) -> &Ledger {
+        &self.ledger
     }
 
     pub fn mempool_len(&self) -> usize {
@@ -79,13 +102,106 @@ impl Node {
         self.conns.lock().unwrap().keys().cloned().collect()
     }
 
-    /// Transaksi dari klien lokal. Diverifikasi, masuk mempool, lalu disebarkan ke semua peer.
-    pub fn submit(&self, tx: SignedTx) -> Result<bool, AuthError> {
-        let added = self.mempool.lock().unwrap().add(tx.clone())?;
+    fn mempool_all(&self) -> Vec<SignedTx> {
+        self.mempool.lock().unwrap().all()
+    }
+
+    /// Transaksi dari klien lokal. Lolos admission, lalu disebarkan ke semua peer.
+    pub async fn submit(&self, tx: SignedTx) -> Result<bool, AdmissionError> {
+        let added = self.admit_tx(tx.clone()).await?;
         if added {
             self.broadcast(Message::Tx { tx }, None);
         }
         Ok(added)
+    }
+
+    /// Verifikasi, baca keadaan database, lalu admission di mempool.
+    /// Database dibaca sebelum mempool dikunci, sehingga tidak ada kunci yang ditahan melewati .await.
+    async fn admit_tx(&self, tx: SignedTx) -> Result<bool, AdmissionError> {
+        verify_tx(&tx)?;
+
+        let pengirim = self
+            .ledger
+            .get_account(&tx.sender)
+            .await
+            .map_err(|e| AdmissionError::Db(e.to_string()))?
+            .ok_or_else(|| AdmissionError::AkunTidakAda(tx.sender.clone()))?;
+
+        let penerima = self
+            .ledger
+            .get_account(&tx.receiver)
+            .await
+            .map_err(|e| AdmissionError::Db(e.to_string()))?;
+        if penerima.is_none() {
+            return Err(AdmissionError::AkunTidakAda(tx.receiver.clone()));
+        }
+
+        self.mempool.lock().unwrap().admit(tx, pengirim)
+    }
+
+    /// Processor: mengeksekusi transaksi tertunda sesuai urutan nonce per pengirim.
+    /// Aturan sama dengan Python: nonce usang dibuang, celah ditahan, eksekusi gagal dilaporkan.
+    pub async fn process(&self) -> ProcessReport {
+        let mut report = ProcessReport::default();
+
+        loop {
+            let mut progress = false;
+            let mut kandidat = self.mempool_all();
+            kandidat.sort_by(|a, b| (a.sender.as_str(), a.nonce).cmp(&(b.sender.as_str(), b.nonce)));
+
+            // Pengirim yang sedang menunggu celah atau sudah gagal, dilewati sampai putaran berikutnya.
+            let mut tertahan: HashSet<String> = HashSet::new();
+
+            for tx in kandidat {
+                if tertahan.contains(&tx.sender) {
+                    continue;
+                }
+
+                let state = match self.ledger.get_account(&tx.sender).await {
+                    Ok(Some(s)) => s,
+                    _ => {
+                        tertahan.insert(tx.sender.clone());
+                        continue;
+                    }
+                };
+
+                let nonce = i64::try_from(tx.nonce).unwrap_or(i64::MAX);
+
+                if nonce <= state.nonce {
+                    self.mempool.lock().unwrap().remove(&tx.tx_id);
+                    report.dibuang.push(tx.tx_id);
+                    continue;
+                }
+
+                if nonce != state.nonce + 1 {
+                    tertahan.insert(tx.sender.clone());
+                    continue;
+                }
+
+                match self.ledger.execute_tx(&tx).await {
+                    Ok(()) => {
+                        self.mempool.lock().unwrap().remove(&tx.tx_id);
+                        report.executed.push(tx.tx_id);
+                        progress = true;
+                    }
+                    Err(e) => {
+                        self.mempool.lock().unwrap().remove(&tx.tx_id);
+                        tertahan.insert(tx.sender.clone());
+                        report.ditolak.push(Rejected {
+                            tx_id: tx.tx_id,
+                            reason: e.to_string(),
+                        });
+                    }
+                }
+            }
+
+            if !progress {
+                break;
+            }
+        }
+
+        report.menunggu = self.mempool_ids();
+        report
     }
 
     /// Mulai melayani koneksi masuk dan terus mencoba terhubung ke semua peer.
@@ -189,7 +305,7 @@ impl Node {
             tokio::select! {
                 _ = &mut kill_rx => break Outcome::Closed,
                 msg = read_msg(&mut reader) => match msg {
-                    Some(m) => self.handle(&peer, &tx, m),
+                    Some(m) => self.handle(&peer, &tx, m).await,
                     None => break Outcome::Closed,
                 },
             }
@@ -233,12 +349,12 @@ impl Node {
         }
     }
 
-    fn handle(&self, peer: &str, out: &mpsc::UnboundedSender<Message>, msg: Message) {
+    async fn handle(&self, peer: &str, out: &mpsc::UnboundedSender<Message>, msg: Message) {
         match msg {
-            Message::Tx { tx } => self.receive_tx(peer, tx),
+            Message::Tx { tx } => self.receive_tx(peer, tx).await,
             Message::Sync { txs } => {
                 for tx in txs {
-                    self.receive_tx(peer, tx);
+                    self.receive_tx(peer, tx).await;
                 }
             }
             Message::Ping => {
@@ -248,10 +364,9 @@ impl Node {
         }
     }
 
-    /// Gossip: transaksi yang tidak sah dibuang. Yang baru diteruskan ke peer lain, kecuali pengirimnya.
-    fn receive_tx(&self, from: &str, tx: SignedTx) {
-        let added = self.mempool.lock().unwrap().add(tx.clone());
-        if let Ok(true) = added {
+    /// Gossip: transaksi yang tidak lolos admission dibuang. Yang baru diteruskan ke peer lain, kecuali pengirimnya.
+    async fn receive_tx(&self, from: &str, tx: SignedTx) {
+        if let Ok(true) = self.admit_tx(tx.clone()).await {
             self.broadcast(Message::Tx { tx }, Some(from));
         }
     }
@@ -264,10 +379,6 @@ impl Node {
             }
             let _ = conn.tx.send(msg.clone());
         }
-    }
-
-    fn mempool_all(&self) -> Vec<SignedTx> {
-        self.mempool.lock().unwrap().all()
     }
 }
 

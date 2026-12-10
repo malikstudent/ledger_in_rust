@@ -7,14 +7,18 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use ledger_in_rust::ledger::Ledger;
+use ledger_in_rust::mempool::AdmissionError;
 use ledger_in_rust::p2p::Node;
 use ledger_in_rust::signatures::SignedTx;
 use serde_json::{json, Value};
+use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() {
     let node_id = env::var("NODE_ID").unwrap_or_else(|_| "local".into());
+    let db_url = env::var("DATABASE_URL").expect("DATABASE_URL belum diset");
     let p2p_port = env::var("P2P_PORT").unwrap_or_else(|_| "6000".into());
     let http_port = env::var("HTTP_PORT").unwrap_or_else(|_| "8000".into());
     let peers: Vec<String> = env::var("PEERS")
@@ -24,7 +28,17 @@ async fn main() {
         .filter(|s| !s.is_empty())
         .collect();
 
-    let node = Arc::new(Node::new(&node_id));
+    let pool = PgPoolOptions::new()
+        .max_connections(10)
+        .connect(&db_url)
+        .await
+        .expect("koneksi database gagal");
+    sqlx::migrate!("./migrations")
+        .run(&pool)
+        .await
+        .expect("migrasi gagal");
+
+    let node = Arc::new(Node::new(&node_id, Ledger::new(pool)));
 
     let p2p_listener = TcpListener::bind(format!("0.0.0.0:{p2p_port}"))
         .await
@@ -36,6 +50,7 @@ async fn main() {
         .route("/mempool", get(mempool))
         .route("/peers", get(peers_handler))
         .route("/tx/submit", post(submit))
+        .route("/tx/process", post(process))
         .with_state(node);
 
     let http_listener = TcpListener::bind(format!("0.0.0.0:{http_port}"))
@@ -62,11 +77,38 @@ async fn peers_handler(State(node): State<Arc<Node>>) -> Json<Value> {
     Json(json!({ "node": node.node_id(), "connected": connected }))
 }
 
-async fn submit(State(node): State<Arc<Node>>, Json(tx): Json<SignedTx>) -> (StatusCode, Json<Value>) {
+async fn submit(
+    State(node): State<Arc<Node>>,
+    Json(tx): Json<SignedTx>,
+) -> (StatusCode, Json<Value>) {
     let tx_id = tx.tx_id.clone();
-    match node.submit(tx) {
-        Ok(true) => (StatusCode::ACCEPTED, Json(json!({ "tx_id": tx_id, "status": "pending" }))),
-        Ok(false) => (StatusCode::OK, Json(json!({ "tx_id": tx_id, "status": "already_known" }))),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "detail": e.to_string() }))),
+    match node.submit(tx).await {
+        Ok(true) => (
+            StatusCode::ACCEPTED,
+            Json(json!({ "tx_id": tx_id, "status": "pending" })),
+        ),
+        Ok(false) => (
+            StatusCode::OK,
+            Json(json!({ "tx_id": tx_id, "status": "already_known" })),
+        ),
+        Err(e @ AdmissionError::Db(_)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "detail": e.to_string() })),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "detail": e.to_string() })),
+        ),
     }
+}
+
+async fn process(State(node): State<Arc<Node>>) -> Json<Value> {
+    let r = node.process().await;
+    Json(json!({
+        "node": node.node_id(),
+        "executed": r.executed,
+        "dibuang": r.dibuang,
+        "ditolak": r.ditolak,
+        "menunggu": r.menunggu,
+    }))
 }

@@ -10,10 +10,13 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::auth::verify_tx;
+use crate::chain::Chain;
 use crate::ledger::Ledger;
 use crate::mempool::{AdmissionError, Mempool};
 use crate::signatures::SignedTx;
 
+/// Jumlah transaksi per blok jika BLOCK_SIZE tidak diatur.
+pub const DEFAULT_BLOCK_SIZE: usize = 5;
 pub const PROTOCOL_VERSION: u32 = 1;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -54,7 +57,7 @@ pub struct Rejected {
     pub reason: String,
 }
 
-/// Hasil satu kali `process`. Field ini juga dikirim sebagai JSON ke klien.
+/// Hasil satu kali `process`. Dikirim sebagai JSON ke klien.
 #[derive(Debug, Default, Serialize)]
 pub struct ProcessReport {
     pub executed: Vec<String>,
@@ -66,6 +69,9 @@ pub struct ProcessReport {
 pub struct Node {
     node_id: String,
     ledger: Ledger,
+    block_size: usize,
+    chain: Mutex<Chain>,
+    pending: Mutex<Vec<SignedTx>>,
     mempool: Mutex<Mempool>,
     conns: Mutex<HashMap<String, Conn>>,
     next_id: AtomicU64,
@@ -73,9 +79,16 @@ pub struct Node {
 
 impl Node {
     pub fn new(node_id: &str, ledger: Ledger) -> Self {
+        Self::with_block_size(node_id, ledger, DEFAULT_BLOCK_SIZE)
+    }
+
+    pub fn with_block_size(node_id: &str, ledger: Ledger, block_size: usize) -> Self {
         Node {
             node_id: node_id.to_string(),
             ledger,
+            block_size,
+            chain: Mutex::new(Chain::new()),
+            pending: Mutex::new(Vec::new()),
             mempool: Mutex::new(Mempool::default()),
             conns: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
@@ -88,6 +101,16 @@ impl Node {
 
     pub fn ledger(&self) -> &Ledger {
         &self.ledger
+    }
+
+    /// Salinan rantai saat ini.
+    pub fn chain(&self) -> Chain {
+        self.chain.lock().unwrap().clone()
+    }
+
+    /// Jumlah transaksi tereksekusi yang belum membentuk blok.
+    pub fn pending_block_len(&self) -> usize {
+        self.pending.lock().unwrap().len()
     }
 
     pub fn mempool_len(&self) -> usize {
@@ -139,6 +162,23 @@ impl Node {
         self.mempool.lock().unwrap().admit(tx, pengirim)
     }
 
+    /// Mencatat transaksi tereksekusi ke buffer. Saat buffer penuh, blok dibentuk.
+    /// Kunci buffer dan rantai tidak pernah ditahan bersamaan.
+    fn record_block(&self, tx: SignedTx) {
+        let siap = {
+            let mut pending = self.pending.lock().unwrap();
+            pending.push(tx);
+            if pending.len() >= self.block_size {
+                Some(std::mem::take(&mut *pending))
+            } else {
+                None
+            }
+        };
+        if let Some(txs) = siap {
+            self.chain.lock().unwrap().append(txs);
+        }
+    }
+
     /// Processor: mengeksekusi transaksi tertunda sesuai urutan nonce per pengirim.
     /// Aturan sama dengan Python: nonce usang dibuang, celah ditahan, eksekusi gagal dilaporkan.
     pub async fn process(&self) -> ProcessReport {
@@ -181,6 +221,7 @@ impl Node {
                 match self.ledger.execute_tx(&tx).await {
                     Ok(()) => {
                         self.mempool.lock().unwrap().remove(&tx.tx_id);
+                        self.record_block(tx.clone());
                         report.executed.push(tx.tx_id);
                         progress = true;
                     }
@@ -341,7 +382,7 @@ impl Node {
         true
     }
 
-    /// Hapus slot hanya jika masih milik koneksi ini. Koneksi yang sudah diganti tidak menghapus slot baru.
+    /// Hapus slot hanya jika masih milik koneksi ini.
     fn remove_slot(&self, peer: &str, id: u64) {
         let mut conns = self.conns.lock().unwrap();
         if conns.get(peer).map(|c| c.id) == Some(id) {

@@ -21,6 +21,10 @@ async fn main() {
     let db_url = env::var("DATABASE_URL").expect("DATABASE_URL belum diset");
     let p2p_port = env::var("P2P_PORT").unwrap_or_else(|_| "6000".into());
     let http_port = env::var("HTTP_PORT").unwrap_or_else(|_| "8000".into());
+    let block_size: usize = env::var("BLOCK_SIZE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5);
     let peers: Vec<String> = env::var("PEERS")
         .unwrap_or_default()
         .split(',')
@@ -38,7 +42,11 @@ async fn main() {
         .await
         .expect("migrasi gagal");
 
-    let node = Arc::new(Node::new(&node_id, Ledger::new(pool)));
+    let node = Arc::new(Node::with_block_size(
+        &node_id,
+        Ledger::new(pool),
+        block_size,
+    ));
 
     let p2p_listener = TcpListener::bind(format!("0.0.0.0:{p2p_port}"))
         .await
@@ -49,6 +57,7 @@ async fn main() {
         .route("/health", get(health))
         .route("/mempool", get(mempool))
         .route("/peers", get(peers_handler))
+        .route("/chain", get(chain))
         .route("/tx/submit", post(submit))
         .route("/tx/process", post(process))
         .with_state(node);
@@ -75,6 +84,16 @@ async fn peers_handler(State(node): State<Arc<Node>>) -> Json<Value> {
     let mut connected = node.peer_ids();
     connected.sort();
     Json(json!({ "node": node.node_id(), "connected": connected }))
+}
+
+async fn chain(State(node): State<Arc<Node>>) -> Json<Value> {
+    let c = node.chain();
+    Json(json!({
+        "node": node.node_id(),
+        "length": c.len(),
+        "blocks": c.blocks(),
+        "valid": c.validate().is_ok(),
+    }))
 }
 
 async fn submit(

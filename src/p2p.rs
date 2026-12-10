@@ -24,12 +24,15 @@ const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 const DUPLICATE_RECONNECT_DELAY: Duration = Duration::from_secs(10);
 
+/// Pesan di jaringan. Satu objek JSON per baris, dengan field "type" sebagai penanda.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "UPPERCASE")]
 pub enum Message {
     Hello { node_id: String, version: u32 },
     Sync { txs: Vec<SignedTx> },
     Tx { tx: SignedTx },
+    /// Blok baru yang baru terbentuk di node pembuatnya.
+    Block { block: Block },
     ChainReq,
     Chain { blocks: Vec<Block> },
     Ping,
@@ -174,26 +177,30 @@ impl Node {
         self.mempool.lock().unwrap().admit(tx, pengirim)
     }
 
-    /// Mencatat transaksi tereksekusi. Blok dibuat hanya jika node ini validator
-    /// dengan giliran untuk index blok berikutnya. Kunci tidak pernah ditahan bersamaan.
-    fn record_block(&self, tx: SignedTx) {
-        let siap = {
-            let mut pending = self.pending.lock().unwrap();
-            pending.push(tx);
+    /// Mencatat transaksi tereksekusi. Mengembalikan blok jika blok baru terbentuk di node ini.
+    /// Blok hanya dibentuk oleh validator yang gilirannya untuk index berikutnya.
+    /// Setiap kunci diambil dan dilepas sendiri-sendiri, tidak ada yang ditahan bersamaan.
+    fn record_block(&self, tx: SignedTx) -> Option<Block> {
+        {
+            self.pending.lock().unwrap().push(tx);
+        }
+        let penuh = {
+            let pending = self.pending.lock().unwrap();
             pending.len() >= self.block_size
         };
-        if !siap {
-            return;
+        if !penuh {
+            return None;
         }
 
         let index_berikut = self.chain.lock().unwrap().len() as u64;
         if self.authority.proposer_for(index_berikut) != self.node_id {
             // Bukan gilirannya. Buffer tetap utuh sampai node ini mendapat giliran.
-            return;
+            return None;
         }
 
         let txs = std::mem::take(&mut *self.pending.lock().unwrap());
-        self.chain.lock().unwrap().append_by(&self.node_id, txs);
+        let block = self.chain.lock().unwrap().append_by(&self.node_id, txs);
+        Some(block)
     }
 
     /// Menerapkan rantai dari node lain. Ledger dan rantai hanya berubah jika semua pemeriksaan lolos.
@@ -210,6 +217,7 @@ impl Node {
         }
     }
 
+    /// Membuang transaksi di mempool yang nonce-nya sudah tercakup database.
     async fn bersihkan_mempool(&self) {
         let mut usang = Vec::new();
         for tx in self.mempool_all() {
@@ -228,6 +236,7 @@ impl Node {
 
     pub async fn process(&self) -> ProcessReport {
         let mut report = ProcessReport::default();
+        let mut blok_baru: Vec<Block> = Vec::new();
 
         loop {
             let mut progress = false;
@@ -265,7 +274,9 @@ impl Node {
                 match self.ledger.execute_tx(&tx).await {
                     Ok(()) => {
                         self.mempool.lock().unwrap().remove(&tx.tx_id);
-                        self.record_block(tx.clone());
+                        if let Some(b) = self.record_block(tx.clone()) {
+                            blok_baru.push(b);
+                        }
                         report.executed.push(tx.tx_id);
                         progress = true;
                     }
@@ -283,6 +294,11 @@ impl Node {
             if !progress {
                 break;
             }
+        }
+
+        // Siarkan blok yang terbentuk, setelah semua kunci dilepas, berurutan sesuai index.
+        for b in blok_baru {
+            self.broadcast(Message::Block { block: b }, None);
         }
 
         report.menunggu = self.mempool_ids();
@@ -433,6 +449,7 @@ impl Node {
                     self.receive_tx(peer, tx).await;
                 }
             }
+            Message::Block { block } => self.receive_block(peer, block, out).await,
             Message::ChainReq => {
                 let blocks = self.chain().blocks().to_vec();
                 let _ = out.send(Message::Chain { blocks });
@@ -446,6 +463,27 @@ impl Node {
                 let _ = out.send(Message::Pong);
             }
             Message::Pong | Message::Hello { .. } => {}
+        }
+    }
+
+    /// Blok baru dari peer. Jika tepat menyambung ke rantai lokal, diverifikasi lewat jalur
+    /// sinkronisasi yang sama. Jika index melompat, minta rantai penuh. Blok yang sudah dimiliki diabaikan.
+    /// Blok yang diterima dan valid diteruskan ke peer lain selain pengirimnya.
+    async fn receive_block(&self, peer: &str, block: Block, out: &mpsc::UnboundedSender<Message>) {
+        let local_len = self.chain().len() as u64;
+        if block.index < local_len {
+            return;
+        }
+        if block.index > local_len {
+            let _ = out.send(Message::ChainReq);
+            return;
+        }
+
+        let kandidat = self.chain().with_block(block.clone());
+        match self.sync_from(kandidat.blocks().to_vec()).await {
+            Ok(true) => self.broadcast(Message::Block { block }, Some(peer)),
+            Ok(false) => {}
+            Err(e) => eprintln!("[{}] blok {} dari {peer} ditolak: {e}", self.node_id, block.index),
         }
     }
 

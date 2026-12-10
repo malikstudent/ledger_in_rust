@@ -6,7 +6,6 @@ use sha2::{Digest, Sha256};
 use crate::consensus::Authority;
 use crate::signatures::SignedTx;
 
-/// 64 karakter nol sebagai previous_hash blok genesis.
 pub const GENESIS_PREV_HASH: &str = concat!(
     "00000000", "00000000", "00000000", "00000000",
     "00000000", "00000000", "00000000", "00000000"
@@ -15,12 +14,10 @@ pub const GENESIS_PREV_HASH: &str = concat!(
 const TIME_BASE: u64 = 1_700_000_000;
 const BLOCK_SECONDS: u64 = 60;
 
-/// Timestamp deterministik dari index. Tidak disimpan dan tidak di-hash.
 pub fn timestamp_of(index: u64) -> u64 {
     TIME_BASE + index * BLOCK_SECONDS
 }
 
-/// Urutan field alfabetis, sehingga JSON yang di-hash selalu sama.
 #[derive(Serialize)]
 struct HashInput<'a> {
     index: u64,
@@ -39,7 +36,6 @@ fn compute_hash(index: u64, previous_hash: &str, proposer: &str, txs: &[SignedTx
 pub struct Block {
     pub index: u64,
     pub previous_hash: String,
-    /// Validator yang membuat blok. Kosong untuk genesis. Ikut di-hash.
     pub proposer: String,
     pub txs: Vec<SignedTx>,
     pub hash: String,
@@ -99,26 +95,31 @@ impl Chain {
         self.blocks.len()
     }
 
-    /// Menambahkan blok tanpa menentukan pembuat. Dipakai tes murni rantai.
     pub fn append(&mut self, txs: Vec<SignedTx>) {
         self.append_by("", txs);
     }
 
-    /// Menambahkan blok yang dibuat oleh `proposer`.
-    pub fn append_by(&mut self, proposer: &str, txs: Vec<SignedTx>) {
+    /// Menambahkan blok yang dibuat oleh `proposer` dan mengembalikan salinannya.
+    pub fn append_by(&mut self, proposer: &str, txs: Vec<SignedTx>) -> Block {
         let last = self.blocks.last().expect("rantai selalu punya genesis");
         let index = last.index + 1;
         let prev = last.hash.clone();
-        self.blocks
-            .push(Block::new(index, prev, proposer.to_string(), txs));
+        let b = Block::new(index, prev, proposer.to_string(), txs);
+        self.blocks.push(b.clone());
+        b
     }
 
-    /// Pemeriksaan tanpa aturan validator: tautan dan hash saja.
+    /// Rantai kandidat: rantai ini ditambah satu blok, tanpa mengubah rantai asal.
+    pub fn with_block(&self, block: Block) -> Chain {
+        let mut blocks = self.blocks.clone();
+        blocks.push(block);
+        Chain { blocks }
+    }
+
     pub fn validate(&self) -> Result<(), ChainError> {
         self.periksa_tautan_dan_hash()
     }
 
-    /// Pemeriksaan lengkap: tautan, hash, dan giliran validator.
     pub fn validate_with(&self, auth: &Authority) -> Result<(), ChainError> {
         self.periksa_tautan_dan_hash()?;
         for b in self.blocks.iter().skip(1) {

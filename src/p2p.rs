@@ -9,7 +9,8 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::mempool::{AddError, Mempool, Tx};
+use crate::mempool::{AddError, Mempool};
+use crate::tx::Tx;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);

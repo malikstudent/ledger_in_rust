@@ -1,7 +1,7 @@
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::mempool::Tx;
+use crate::tx::Tx;
 
 // Urutan field harus alfabetis, karena serde menulis JSON sesuai urutan field.
 #[derive(Serialize)]

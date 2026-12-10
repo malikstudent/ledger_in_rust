@@ -1,18 +1,8 @@
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
 
 use crate::hashing::compute_tx_id;
-
-/// Transaksi sebagai dikirim lewat jaringan. Field sama dengan patokan Python.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Tx {
-    pub tx_id: String,
-    pub sender: String,
-    pub receiver: String,
-    pub amount: i64,
-    pub nonce: u64,
-}
+use crate::tx::Tx;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum AddError {

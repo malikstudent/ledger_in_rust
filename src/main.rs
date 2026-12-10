@@ -7,7 +7,8 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use ledger_in_rust::mempool::{AddError, Tx};
+use ledger_in_rust::mempool::AddError;
+use ledger_in_rust::tx::Tx;
 use ledger_in_rust::p2p::Node;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;

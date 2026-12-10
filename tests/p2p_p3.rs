@@ -2,7 +2,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ledger_in_rust::hashing::compute_tx_id;
-use ledger_in_rust::mempool::{AddError, Mempool, Tx};
+use ledger_in_rust::mempool::{AddError, Mempool};
+use ledger_in_rust::tx::Tx;
 use ledger_in_rust::p2p::Node;
 use tokio::net::TcpListener;
 

@@ -17,7 +17,7 @@ pub async fn pool_bersih(max_conn: u32) -> (MutexGuard<'static, ()>, PgPool, Str
         .expect("koneksi database gagal");
 
     sqlx::migrate!("./migrations").run(&pool).await.expect("migrasi gagal");
-    sqlx::query("TRUNCATE accounts").execute(&pool).await.expect("truncate gagal");
+    sqlx::query("TRUNCATE accounts, executed_txs").execute(&pool).await.expect("truncate gagal");
     sqlx::query("UPDATE minted SET total = 0 WHERE id = 1")
         .execute(&pool)
         .await

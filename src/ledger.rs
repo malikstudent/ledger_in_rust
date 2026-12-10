@@ -97,49 +97,6 @@ impl Ledger {
             .await
     }
 
-    /// Transfer tanpa tanda tangan, dipakai tes P1 dan P2.
-    pub async fn execute_transfer(
-        &self,
-        from: &str,
-        to: &str,
-        amount: i64,
-    ) -> Result<(), sqlx::Error> {
-        if from == to {
-            return Err(sqlx::Error::Protocol("transfer ke diri sendiri".into()));
-        }
-        if amount <= 0 {
-            return Err(sqlx::Error::Protocol("nominal harus lebih dari 0".into()));
-        }
-
-        let mut tx = self.pool.begin().await?;
-
-        let ids = vec![from.to_string(), to.to_string()];
-        let locked: Vec<(String,)> = sqlx::query_as(
-            "SELECT id FROM accounts WHERE id = ANY($1) ORDER BY id FOR UPDATE",
-        )
-        .bind(ids)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        if locked.len() != 2 {
-            return Err(sqlx::Error::RowNotFound);
-        }
-
-        sqlx::query("UPDATE accounts SET balance = balance - $1 WHERE id = $2")
-            .bind(amount)
-            .bind(from)
-            .execute(&mut *tx)
-            .await?;
-
-        sqlx::query("UPDATE accounts SET balance = balance + $1 WHERE id = $2")
-            .bind(amount)
-            .bind(to)
-            .execute(&mut *tx)
-            .await?;
-
-        tx.commit().await
-    }
-
     /// Eksekusi transaksi bertanda tangan, atomik (padanan execute_tx di Python).
     /// Urutan: verifikasi tanda tangan, kunci baris, cek nonce, cek saldo, lalu ubah.
     pub async fn execute_tx(&self, tx: &SignedTx) -> Result<(), ExecError> {

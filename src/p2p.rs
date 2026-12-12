@@ -479,7 +479,18 @@ impl Node {
     /// Menerapkan rantai dari node lain. Transaksi tereksekusi yang belum masuk blok
     /// dibatalkan, blok peer diterapkan, lalu transaksi yang masih relevan dikembalikan
     /// ke mempool dan dieksekusi ulang oleh process. Semua dalam satu transaksi database.
+    /// Menerapkan rantai dari node lain, lalu mengeksekusi ulang transaksi yang
+    /// dikembalikan ke mempool. `process` dipanggil setelah lock sync dilepas,
+    /// sehingga tidak ada deadlock pada `write_lock`.
     pub async fn sync_from(&self, blocks: Vec<Block>) -> Result<bool, SyncError> {
+        let r = self.sync_inner(blocks).await;
+        if let Ok(true) = r {
+            self.process().await;
+        }
+        r
+    }
+
+    async fn sync_inner(&self, blocks: Vec<Block>) -> Result<bool, SyncError> {
         let _w = self.write_lock.lock().await;
         let local = self.chain();
 

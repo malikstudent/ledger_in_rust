@@ -7,12 +7,12 @@ use crate::auth::verify_tx;
 use crate::chain::{Block, Chain, ChainError};
 use crate::consensus::Authority;
 use crate::ledger::Ledger;
+use crate::signatures::SignedTx;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SyncError {
     Rantai(ChainError),
     Fork { index: u64 },
-    PendingBelumDiblok(usize),
     Tx(String),
     Db(String),
 }
@@ -22,9 +22,6 @@ impl fmt::Display for SyncError {
         match self {
             SyncError::Rantai(e) => write!(f, "rantai tidak valid: {e}"),
             SyncError::Fork { index } => write!(f, "fork: blok {index} berbeda dengan rantai lokal"),
-            SyncError::PendingBelumDiblok(n) => {
-                write!(f, "masih ada {n} transaksi tereksekusi yang belum membentuk blok")
-            }
             SyncError::Tx(e) => write!(f, "transaksi dalam rantai gagal: {e}"),
             SyncError::Db(e) => write!(f, "database: {e}"),
         }
@@ -36,6 +33,32 @@ impl Ledger {
         sqlx::query_as("SELECT id, balance, nonce FROM accounts ORDER BY id")
             .fetch_all(self.pool())
             .await
+    }
+
+    /// Membalik efek satu transaksi yang sudah dieksekusi. Dipanggil dari yang terakhir
+    /// dieksekusi, supaya saldo dan nonce kembali ke keadaan sebelumnya.
+    pub async fn undo_tx_in(
+        &self,
+        db: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        tx: &SignedTx,
+    ) -> Result<(), sqlx::Error> {
+        let nonce = i64::try_from(tx.nonce).unwrap_or(i64::MAX);
+        sqlx::query("UPDATE accounts SET balance = balance + $1, nonce = nonce - 1 WHERE id = $2")
+            .bind(tx.amount)
+            .bind(tx.sender.as_str())
+            .execute(&mut **db)
+            .await?;
+        sqlx::query("UPDATE accounts SET balance = balance - $1 WHERE id = $2")
+            .bind(tx.amount)
+            .bind(tx.receiver.as_str())
+            .execute(&mut **db)
+            .await?;
+        sqlx::query("DELETE FROM executed_txs WHERE sender = $1 AND nonce = $2")
+            .bind(tx.sender.as_str())
+            .bind(nonce)
+            .execute(&mut **db)
+            .await?;
+        Ok(())
     }
 }
 
@@ -58,13 +81,12 @@ pub async fn digest_keadaan(ledger: &Ledger, tip: &str) -> Result<String, sqlx::
     Ok(hex::encode(Sha256::digest(bytes)))
 }
 
-/// Memvalidasi rantai kandidat. Tidak menyentuh ledger.
+/// Memvalidasi rantai kandidat. Tidak menyentuh ledger dan tidak memeriksa pending;
+/// pending dibatalkan oleh pemanggil.
 /// Ok(None): kandidat tidak lebih panjang (finality).
-/// Ok(Some(rantai)): kandidat lolos semua pemeriksaan; penerapannya dilakukan pemanggil.
 pub fn sinkronkan(
     auth: &Authority,
     local: &Chain,
-    pending_len: usize,
     blocks: Vec<Block>,
 ) -> Result<Option<Chain>, SyncError> {
     let cand = Chain::from_blocks(blocks);
@@ -72,9 +94,6 @@ pub fn sinkronkan(
 
     if !Authority::boleh_ganti(local, &cand) {
         return Ok(None);
-    }
-    if pending_len > 0 {
-        return Err(SyncError::PendingBelumDiblok(pending_len));
     }
     for i in 0..local.len() {
         if cand.blocks()[i].hash != local.blocks()[i].hash {

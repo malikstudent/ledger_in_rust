@@ -476,14 +476,14 @@ impl Node {
         report
     }
 
-    /// Menerapkan rantai dari node lain. Semua blok dan perubahan saldo ditulis dalam
-    /// satu transaksi database; jika ada yang gagal, tidak ada yang tersimpan.
+    /// Menerapkan rantai dari node lain. Transaksi tereksekusi yang belum masuk blok
+    /// dibatalkan, blok peer diterapkan, lalu transaksi yang masih relevan dikembalikan
+    /// ke mempool dan dieksekusi ulang oleh process. Semua dalam satu transaksi database.
     pub async fn sync_from(&self, blocks: Vec<Block>) -> Result<bool, SyncError> {
         let _w = self.write_lock.lock().await;
         let local = self.chain();
-        let pending_len = self.pending_block_len();
 
-        let cand = match sinkronkan(&self.authority, &local, pending_len, blocks)? {
+        let cand = match sinkronkan(&self.authority, &local, blocks)? {
             None => return Ok(false),
             Some(c) => c,
         };
@@ -496,6 +496,29 @@ impl Node {
             .await
             .map_err(|e| SyncError::Db(e.to_string()))?;
 
+        // 1. Batalkan pending, dari yang terakhir dieksekusi.
+        let pend_rows: Vec<(String,)> =
+            sqlx::query_as("SELECT data FROM pending ORDER BY seq DESC")
+                .fetch_all(&mut *db)
+                .await
+                .map_err(|e| SyncError::Db(e.to_string()))?;
+        let mut dikembalikan: Vec<SignedTx> = Vec::with_capacity(pend_rows.len());
+        for (s,) in &pend_rows {
+            let tx = parse_tx(s).map_err(|e| SyncError::Db(e.to_string()))?;
+            self.ledger
+                .undo_tx_in(&mut db, &tx)
+                .await
+                .map_err(|e| SyncError::Db(e.to_string()))?;
+            dikembalikan.push(tx);
+        }
+        dikembalikan.reverse();
+
+        sqlx::query("DELETE FROM pending")
+            .execute(&mut *db)
+            .await
+            .map_err(|e| SyncError::Db(e.to_string()))?;
+
+        // 2. Terapkan blok peer.
         for b in &baru {
             for tx in &b.txs {
                 self.ledger
@@ -516,6 +539,22 @@ impl Node {
             .map_err(|e| SyncError::Db(e.to_string()))?;
         }
 
+        // 3. Kembalikan transaksi yang dibatalkan ke mempool database.
+        for tx in &dikembalikan {
+            sqlx::query(
+                "INSERT INTO mempool (tx_id, sender, nonce, data) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (tx_id) DO NOTHING",
+            )
+            .bind(&tx.tx_id)
+            .bind(&tx.sender)
+            .bind(i64::try_from(tx.nonce).unwrap_or(i64::MAX))
+            .bind(to_json(tx).map_err(SyncError::Db)?)
+            .execute(&mut *db)
+            .await
+            .map_err(|e| SyncError::Db(e.to_string()))?;
+        }
+
+        // 4. Buang yang nonce-nya sudah tercakup rantai. Ini mencegah eksekusi ganda.
         let stale: Vec<(String,)> = sqlx::query_as(
             "DELETE FROM mempool m USING accounts a
              WHERE m.sender = a.id AND m.nonce <= a.nonce
@@ -525,19 +564,22 @@ impl Node {
         .await
         .map_err(|e| SyncError::Db(e.to_string()))?;
 
-        sqlx::query("DELETE FROM pending")
-            .execute(&mut *db)
-            .await
-            .map_err(|e| SyncError::Db(e.to_string()))?;
-
         db.commit()
             .await
             .map_err(|e| SyncError::Db(e.to_string()))?;
 
+        // Memori diperbarui hanya setelah commit berhasil.
+        let stale_ids: HashSet<String> = stale.into_iter().map(|(id,)| id).collect();
         *self.chain.lock().unwrap() = cand;
+        self.pending.lock().unwrap().clear();
         let mut mp = self.mempool.lock().unwrap();
-        for (id,) in stale {
-            mp.remove(&id);
+        for id in &stale_ids {
+            mp.remove(id);
+        }
+        for tx in dikembalikan {
+            if !stale_ids.contains(&tx.tx_id) {
+                mp.restore(tx);
+            }
         }
         Ok(true)
     }

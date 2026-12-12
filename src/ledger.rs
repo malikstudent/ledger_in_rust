@@ -1,11 +1,16 @@
 use std::fmt;
 
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::auth::{verify_tx, AuthError};
 use crate::signatures::SignedTx;
 
-/// Error eksekusi transaksi bertanda tangan (P6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountState {
+    pub saldo: i64,
+    pub nonce: i64,
+}
+
 #[derive(Debug)]
 pub enum ExecError {
     Auth(AuthError),
@@ -49,13 +54,6 @@ impl From<sqlx::Error> for ExecError {
     }
 }
 
-/// Keadaan akun untuk admission dan processor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AccountState {
-    pub saldo: i64,
-    pub nonce: i64,
-}
-
 pub struct Ledger {
     pool: PgPool,
 }
@@ -65,7 +63,10 @@ impl Ledger {
         Ledger { pool }
     }
 
-    /// Membuat akun dengan saldo awal (genesis). Saldo awal dicatat sebagai minting.
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
     pub async fn create_account(&self, id: &str, balance: i64) -> Result<(), sqlx::Error> {
         let mut tx = self.pool.begin().await?;
 
@@ -97,9 +98,31 @@ impl Ledger {
             .await
     }
 
-    /// Eksekusi transaksi bertanda tangan, atomik (padanan execute_tx di Python).
-    /// Urutan: verifikasi tanda tangan, kunci baris, cek nonce, cek saldo, lalu ubah.
+    pub async fn get_account(&self, id: &str) -> Result<Option<AccountState>, sqlx::Error> {
+        let row: Option<(i64, i64)> =
+            sqlx::query_as("SELECT balance, nonce FROM accounts WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map(|(saldo, nonce)| AccountState { saldo, nonce }))
+    }
+
+    /// Eksekusi transaksi dalam transaksi database sendiri.
     pub async fn execute_tx(&self, tx: &SignedTx) -> Result<(), ExecError> {
+        let mut db = self.pool.begin().await?;
+        self.execute_tx_in(&mut db, tx).await?;
+        db.commit().await?;
+        Ok(())
+    }
+
+    /// Eksekusi transaksi di dalam transaksi database milik pemanggil.
+    /// Dipakai saat perubahan saldo harus disimpan bersama blok dan mempool.
+    /// Jika pemanggil tidak commit, semua perubahan dibatalkan.
+    pub async fn execute_tx_in(
+        &self,
+        db: &mut Transaction<'_, Postgres>,
+        tx: &SignedTx,
+    ) -> Result<(), ExecError> {
         verify_tx(tx)?;
 
         if tx.sender == tx.receiver {
@@ -109,14 +132,11 @@ impl Ledger {
             return Err(ExecError::NominalTidakValid);
         }
 
-        let mut db = self.pool.begin().await?;
-
-        // Kunci kedua baris dalam urutan id yang sama, supaya tidak deadlock.
         let rows: Vec<(String, i64, i64)> = sqlx::query_as(
             "SELECT id, balance, nonce FROM accounts WHERE id = ANY($1) ORDER BY id FOR UPDATE",
         )
         .bind(vec![tx.sender.clone(), tx.receiver.clone()])
-        .fetch_all(&mut *db)
+        .fetch_all(&mut **db)
         .await?;
 
         if !rows.iter().any(|r| r.0 == tx.receiver) {
@@ -145,42 +165,25 @@ impl Ledger {
         sqlx::query("UPDATE accounts SET balance = balance - $1, nonce = nonce + 1 WHERE id = $2")
             .bind(tx.amount)
             .bind(tx.sender.as_str())
-            .execute(&mut *db)
+            .execute(&mut **db)
             .await?;
 
         sqlx::query("UPDATE accounts SET balance = balance + $1 WHERE id = $2")
             .bind(tx.amount)
             .bind(tx.receiver.as_str())
-            .execute(&mut *db)
+            .execute(&mut **db)
             .await?;
 
         sqlx::query("INSERT INTO executed_txs (sender, nonce, tx_id) VALUES ($1, $2, $3)")
             .bind(tx.sender.as_str())
             .bind(diterima)
             .bind(tx.tx_id.as_str())
-            .execute(&mut *db)
+            .execute(&mut **db)
             .await?;
 
-        db.commit().await?;
         Ok(())
     }
 
-    /// Saldo dan nonce akun dalam satu query. None jika akun tidak ada.
-    pub async fn get_account(&self, id: &str) -> Result<Option<AccountState>, sqlx::Error> {
-        let row: Option<(i64, i64)> =
-            sqlx::query_as("SELECT balance, nonce FROM accounts WHERE id = $1")
-                .bind(id)
-                .fetch_optional(&self.pool)
-                .await?;
-        Ok(row.map(|(saldo, nonce)| AccountState { saldo, nonce }))
-    }
-
-    /// Akses pool, dipakai tes untuk memodifikasi data secara langsung.
-    pub fn pool(&self) -> &PgPool {
-        &self.pool
-    }
-
-    /// Mengembalikan (total saldo semua akun, total minted) dalam satu statement.
     pub async fn check_invariant(&self) -> Result<(i64, i64), sqlx::Error> {
         sqlx::query_as::<_, (i64, i64)>(
             "SELECT

@@ -48,6 +48,11 @@ impl Block {
     }
 }
 
+/// Blok genesis. Selalu sama di setiap node.
+pub fn genesis_block() -> Block {
+    Block::new(0, GENESIS_PREV_HASH.to_string(), String::new(), vec![])
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChainError {
     PrevHashTidakCocok { index: u64 },
@@ -78,9 +83,7 @@ pub struct Chain {
 
 impl Chain {
     pub fn new() -> Self {
-        Chain {
-            blocks: vec![Block::new(0, GENESIS_PREV_HASH.to_string(), String::new(), vec![])],
-        }
+        Chain { blocks: vec![genesis_block()] }
     }
 
     pub fn from_blocks(blocks: Vec<Block>) -> Self {
@@ -99,17 +102,23 @@ impl Chain {
         self.append_by("", txs);
     }
 
-    /// Menambahkan blok yang dibuat oleh `proposer` dan mengembalikan salinannya.
     pub fn append_by(&mut self, proposer: &str, txs: Vec<SignedTx>) -> Block {
-        let last = self.blocks.last().expect("rantai selalu punya genesis");
-        let index = last.index + 1;
-        let prev = last.hash.clone();
-        let b = Block::new(index, prev, proposer.to_string(), txs);
+        let b = self.next_block(proposer, txs);
         self.blocks.push(b.clone());
         b
     }
 
-    /// Rantai kandidat: rantai ini ditambah satu blok, tanpa mengubah rantai asal.
+    /// Blok berikutnya yang akan menyambung ke rantai ini. Tidak mengubah rantai.
+    pub fn next_block(&self, proposer: &str, txs: Vec<SignedTx>) -> Block {
+        let last = self.blocks.last().expect("rantai selalu punya genesis");
+        Block::new(last.index + 1, last.hash.clone(), proposer.to_string(), txs)
+    }
+
+    /// Menambahkan blok yang sudah dibentuk oleh `next_block`.
+    pub fn push_block(&mut self, b: Block) {
+        self.blocks.push(b);
+    }
+
     pub fn with_block(&self, block: Block) -> Chain {
         let mut blocks = self.blocks.clone();
         blocks.push(block);

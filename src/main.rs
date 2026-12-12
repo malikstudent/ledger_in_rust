@@ -39,7 +39,11 @@ async fn main() {
         .await
         .expect("migrasi gagal");
 
-    let node = Arc::new(Node::with_config(&node_id, Ledger::new(pool), block_size, authority));
+    let node = Arc::new(
+        Node::load(&node_id, Ledger::new(pool), block_size, authority)
+            .await
+            .expect("memuat state dari database gagal"),
+    );
 
     let p2p_listener = TcpListener::bind(format!("0.0.0.0:{p2p_port}"))
         .await

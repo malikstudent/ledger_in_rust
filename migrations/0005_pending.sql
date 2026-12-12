@@ -1,0 +1,5 @@
+CREATE TABLE IF NOT EXISTS pending (
+    seq   BIGSERIAL PRIMARY KEY,
+    tx_id TEXT NOT NULL UNIQUE,
+    data  TEXT NOT NULL
+);

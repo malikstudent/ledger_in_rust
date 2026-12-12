@@ -5,7 +5,6 @@ use crate::auth::AuthError;
 use crate::ledger::AccountState;
 use crate::signatures::SignedTx;
 
-/// Alasan transaksi ditolak sebelum masuk mempool.
 #[derive(Debug, PartialEq, Eq)]
 pub enum AdmissionError {
     Auth(AuthError),
@@ -39,17 +38,12 @@ impl From<AuthError> for AdmissionError {
     }
 }
 
-/// Kumpulan transaksi yang menunggu. Di memori, seperti versi Python.
-/// BTreeMap dipakai supaya urutan keluarnya selalu sama.
 #[derive(Debug, Default)]
 pub struct Mempool {
     txs: BTreeMap<String, SignedTx>,
 }
 
 impl Mempool {
-    /// Admission untuk transaksi yang sudah diverifikasi dan keadaan pengirimnya sudah dibaca.
-    /// Pemanggil (Node) bertanggung jawab atas verify_tx dan pembacaan database.
-    /// Ok(true): masuk. Ok(false): sudah ada. Err: ditolak.
     pub fn admit(&mut self, tx: SignedTx, pengirim: AccountState) -> Result<bool, AdmissionError> {
         if self.txs.contains_key(&tx.tx_id) {
             return Ok(false);
@@ -68,7 +62,6 @@ impl Mempool {
             return Err(AdmissionError::NonceGandaDiMempool { nonce: tx.nonce });
         }
 
-        // Saldo tersedia = saldo tersimpan dikurangi nominal transaksi tertunda dari pengirim yang sama.
         let tertunda: i64 = self
             .txs
             .values()
@@ -85,6 +78,12 @@ impl Mempool {
 
         self.txs.insert(tx.tx_id.clone(), tx);
         Ok(true)
+    }
+
+    /// Memasukkan transaksi yang sudah pernah diterima (dibaca dari database).
+    /// Tidak menjalankan admission ulang, karena keadaan akun bisa sudah berubah.
+    pub fn restore(&mut self, tx: SignedTx) {
+        self.txs.insert(tx.tx_id.clone(), tx);
     }
 
     pub fn remove(&mut self, tx_id: &str) -> bool {

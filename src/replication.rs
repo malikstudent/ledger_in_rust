@@ -32,7 +32,6 @@ impl fmt::Display for SyncError {
 }
 
 impl Ledger {
-    /// Semua akun, diurutkan berdasarkan id agar hasilnya sama di setiap node.
     pub async fn list_accounts(&self) -> Result<Vec<(String, i64, i64)>, sqlx::Error> {
         sqlx::query_as("SELECT id, balance, nonce FROM accounts ORDER BY id")
             .fetch_all(self.pool())
@@ -47,7 +46,6 @@ struct AccountRow {
     nonce: i64,
 }
 
-/// Sidik jari keadaan: semua akun plus hash blok terakhir.
 pub async fn digest_keadaan(ledger: &Ledger, tip: &str) -> Result<String, sqlx::Error> {
     let akun: Vec<AccountRow> = ledger
         .list_accounts()
@@ -60,11 +58,10 @@ pub async fn digest_keadaan(ledger: &Ledger, tip: &str) -> Result<String, sqlx::
     Ok(hex::encode(Sha256::digest(bytes)))
 }
 
-/// Menerapkan rantai kandidat ke ledger lokal.
-/// Semua pemeriksaan (tautan, hash, giliran, fork, tanda tangan) dilakukan sebelum ledger disentuh.
-/// Ok(None): kandidat tidak lebih panjang (finality, diabaikan).
-pub async fn sinkronkan(
-    ledger: &Ledger,
+/// Memvalidasi rantai kandidat. Tidak menyentuh ledger.
+/// Ok(None): kandidat tidak lebih panjang (finality).
+/// Ok(Some(rantai)): kandidat lolos semua pemeriksaan; penerapannya dilakukan pemanggil.
+pub fn sinkronkan(
     auth: &Authority,
     local: &Chain,
     pending_len: usize,
@@ -84,19 +81,9 @@ pub async fn sinkronkan(
             return Err(SyncError::Fork { index: i as u64 });
         }
     }
-
-    let baru = &cand.blocks()[local.len()..];
-    for b in baru {
+    for b in &cand.blocks()[local.len()..] {
         for tx in &b.txs {
             verify_tx(tx).map_err(|e| SyncError::Tx(e.to_string()))?;
-        }
-    }
-    for b in baru {
-        for tx in &b.txs {
-            ledger
-                .execute_tx(tx)
-                .await
-                .map_err(|e| SyncError::Tx(e.to_string()))?;
         }
     }
     Ok(Some(cand))

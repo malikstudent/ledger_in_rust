@@ -7,10 +7,10 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 
 use crate::auth::verify_tx;
-use crate::chain::{Block, Chain};
+use crate::chain::{genesis_block, Block, Chain};
 use crate::consensus::Authority;
 use crate::ledger::Ledger;
 use crate::mempool::{AdmissionError, Mempool};
@@ -24,14 +24,12 @@ const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 const DUPLICATE_RECONNECT_DELAY: Duration = Duration::from_secs(10);
 
-/// Pesan di jaringan. Satu objek JSON per baris, dengan field "type" sebagai penanda.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "UPPERCASE")]
 pub enum Message {
     Hello { node_id: String, version: u32 },
     Sync { txs: Vec<SignedTx> },
     Tx { tx: SignedTx },
-    /// Blok baru yang baru terbentuk di node pembuatnya.
     Block { block: Block },
     ChainReq,
     Chain { blocks: Vec<Block> },
@@ -76,6 +74,16 @@ pub struct Node {
     mempool: Mutex<Mempool>,
     conns: Mutex<HashMap<String, Conn>>,
     next_id: AtomicU64,
+    /// Menjaga agar proses dan sinkronisasi tidak menulis ke database bersamaan.
+    write_lock: AsyncMutex<()>,
+}
+
+fn parse_tx(s: &str) -> Result<SignedTx, sqlx::Error> {
+    serde_json::from_str(s).map_err(|e| sqlx::Error::Decode(Box::new(e)))
+}
+
+fn to_json<T: Serialize>(v: &T) -> Result<String, String> {
+    serde_json::to_string(v).map_err(|e| e.to_string())
 }
 
 impl Node {
@@ -87,6 +95,7 @@ impl Node {
         Self::with_config(node_id, ledger, block_size, Authority::new(vec![node_id.to_string()]))
     }
 
+    /// Node baru dengan rantai dari genesis, tanpa membaca database.
     pub fn with_config(node_id: &str, ledger: Ledger, block_size: usize, authority: Authority) -> Self {
         Node {
             node_id: node_id.to_string(),
@@ -98,7 +107,69 @@ impl Node {
             mempool: Mutex::new(Mempool::default()),
             conns: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
+            write_lock: AsyncMutex::new(()),
         }
+    }
+
+    /// Memuat rantai, pending, dan mempool dari database. Rantai yang tersimpan
+    /// diperiksa ulang; jika tidak valid, node menolak start.
+    pub async fn load(
+        node_id: &str,
+        ledger: Ledger,
+        block_size: usize,
+        authority: Authority,
+    ) -> Result<Node, sqlx::Error> {
+        let pool = ledger.pool().clone();
+
+        let rows: Vec<(i64, String, String, String, String)> = sqlx::query_as(
+            "SELECT idx, previous_hash, proposer, hash, txs FROM blocks ORDER BY idx",
+        )
+        .fetch_all(&pool)
+        .await?;
+
+        let mut blocks = vec![genesis_block()];
+        for (idx, previous_hash, proposer, hash, txs) in rows {
+            let txs: Vec<SignedTx> = serde_json::from_str(&txs)
+                .map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+            blocks.push(Block {
+                index: idx as u64,
+                previous_hash,
+                proposer,
+                txs,
+                hash,
+            });
+        }
+        let chain = Chain::from_blocks(blocks);
+        chain
+            .validate_with(&authority)
+            .map_err(|e| sqlx::Error::Protocol(format!("rantai di database tidak valid: {e}")))?;
+
+        let pend_rows: Vec<(String,)> =
+            sqlx::query_as("SELECT data FROM pending ORDER BY seq").fetch_all(&pool).await?;
+        let pending = pend_rows
+            .iter()
+            .map(|(s,)| parse_tx(s))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mp_rows: Vec<(String,)> =
+            sqlx::query_as("SELECT data FROM mempool ORDER BY nonce, tx_id").fetch_all(&pool).await?;
+        let mut mempool = Mempool::default();
+        for (s,) in &mp_rows {
+            mempool.restore(parse_tx(s)?);
+        }
+
+        Ok(Node {
+            node_id: node_id.to_string(),
+            ledger,
+            block_size,
+            authority,
+            chain: Mutex::new(chain),
+            pending: Mutex::new(pending),
+            mempool: Mutex::new(mempool),
+            conns: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            write_lock: AsyncMutex::new(()),
+        })
     }
 
     pub fn node_id(&self) -> &str {
@@ -155,6 +226,30 @@ impl Node {
         Ok(added)
     }
 
+    async fn persist_mempool(&self, tx: &SignedTx) -> Result<(), sqlx::Error> {
+        let data = to_json(tx).map_err(|e| sqlx::Error::Protocol(e))?;
+        sqlx::query(
+            "INSERT INTO mempool (tx_id, sender, nonce, data) VALUES ($1, $2, $3, $4)
+             ON CONFLICT (tx_id) DO NOTHING",
+        )
+        .bind(&tx.tx_id)
+        .bind(&tx.sender)
+        .bind(i64::try_from(tx.nonce).unwrap_or(i64::MAX))
+        .bind(data)
+        .execute(self.ledger.pool())
+        .await
+        .map(|_| ())
+    }
+
+    /// Menghapus transaksi dari mempool memori dan database.
+    async fn drop_mempool(&self, tx_id: &str) {
+        self.mempool.lock().unwrap().remove(tx_id);
+        let _ = sqlx::query("DELETE FROM mempool WHERE tx_id = $1")
+            .bind(tx_id)
+            .execute(self.ledger.pool())
+            .await;
+    }
+
     async fn admit_tx(&self, tx: SignedTx) -> Result<bool, AdmissionError> {
         verify_tx(&tx)?;
 
@@ -174,67 +269,86 @@ impl Node {
             return Err(AdmissionError::AkunTidakAda(tx.receiver.clone()));
         }
 
-        self.mempool.lock().unwrap().admit(tx, pengirim)
+        let added = self.mempool.lock().unwrap().admit(tx.clone(), pengirim)?;
+        if added {
+            if let Err(e) = self.persist_mempool(&tx).await {
+                self.mempool.lock().unwrap().remove(&tx.tx_id);
+                return Err(AdmissionError::Db(e.to_string()));
+            }
+        }
+        Ok(added)
     }
 
-    /// Mencatat transaksi tereksekusi. Mengembalikan blok jika blok baru terbentuk di node ini.
-    /// Blok hanya dibentuk oleh validator yang gilirannya untuk index berikutnya.
-    /// Setiap kunci diambil dan dilepas sendiri-sendiri, tidak ada yang ditahan bersamaan.
-    fn record_block(&self, tx: SignedTx) -> Option<Block> {
-        {
-            self.pending.lock().unwrap().push(tx);
-        }
-        let penuh = {
-            let pending = self.pending.lock().unwrap();
-            pending.len() >= self.block_size
-        };
-        if !penuh {
-            return None;
-        }
+    /// Mengeksekusi satu transaksi dan menulis perubahannya dalam satu transaksi database:
+    /// saldo, executed_txs, mempool, pending, dan blok jika buffer penuh.
+    /// Ok(Some(blok)) jika blok baru terbentuk di node ini.
+    async fn execute_and_commit(&self, tx: &SignedTx) -> Result<Option<Block>, String> {
+        let mut db = self.ledger.pool().begin().await.map_err(|e| e.to_string())?;
+
+        self.ledger
+            .execute_tx_in(&mut db, tx)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        sqlx::query("DELETE FROM mempool WHERE tx_id = $1")
+            .bind(&tx.tx_id)
+            .execute(&mut *db)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let mut pending_now: Vec<SignedTx> = self.pending.lock().unwrap().clone();
+        pending_now.push(tx.clone());
+
+        sqlx::query("INSERT INTO pending (tx_id, data) VALUES ($1, $2)")
+            .bind(&tx.tx_id)
+            .bind(to_json(tx)?)
+            .execute(&mut *db)
+            .await
+            .map_err(|e| e.to_string())?;
 
         let index_berikut = self.chain.lock().unwrap().len() as u64;
-        if self.authority.proposer_for(index_berikut) != self.node_id {
-            // Bukan gilirannya. Buffer tetap utuh sampai node ini mendapat giliran.
-            return None;
-        }
+        let block = if pending_now.len() >= self.block_size
+            && self.authority.proposer_for(index_berikut) == self.node_id
+        {
+            let b = self.chain.lock().unwrap().next_block(&self.node_id, pending_now.clone());
+            sqlx::query(
+                "INSERT INTO blocks (idx, previous_hash, proposer, hash, txs) VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(b.index as i64)
+            .bind(&b.previous_hash)
+            .bind(&b.proposer)
+            .bind(&b.hash)
+            .bind(to_json(&b.txs)?)
+            .execute(&mut *db)
+            .await
+            .map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM pending")
+                .execute(&mut *db)
+                .await
+                .map_err(|e| e.to_string())?;
+            Some(b)
+        } else {
+            None
+        };
 
-        let txs = std::mem::take(&mut *self.pending.lock().unwrap());
-        let block = self.chain.lock().unwrap().append_by(&self.node_id, txs);
-        Some(block)
-    }
+        db.commit().await.map_err(|e| e.to_string())?;
 
-    /// Menerapkan rantai dari node lain. Ledger dan rantai hanya berubah jika semua pemeriksaan lolos.
-    pub async fn sync_from(&self, blocks: Vec<Block>) -> Result<bool, SyncError> {
-        let local = self.chain();
-        let pending_len = self.pending_block_len();
-        match sinkronkan(&self.ledger, &self.authority, &local, pending_len, blocks).await? {
-            None => Ok(false),
-            Some(baru) => {
-                *self.chain.lock().unwrap() = baru;
-                self.bersihkan_mempool().await;
-                Ok(true)
+        // Memori diperbarui hanya setelah commit berhasil.
+        self.mempool.lock().unwrap().remove(&tx.tx_id);
+        match &block {
+            Some(b) => {
+                self.chain.lock().unwrap().push_block(b.clone());
+                self.pending.lock().unwrap().clear();
+            }
+            None => {
+                self.pending.lock().unwrap().push(tx.clone());
             }
         }
-    }
-
-    /// Membuang transaksi di mempool yang nonce-nya sudah tercakup database.
-    async fn bersihkan_mempool(&self) {
-        let mut usang = Vec::new();
-        for tx in self.mempool_all() {
-            if let Ok(Some(state)) = self.ledger.get_account(&tx.sender).await {
-                let nonce = i64::try_from(tx.nonce).unwrap_or(i64::MAX);
-                if nonce <= state.nonce {
-                    usang.push(tx.tx_id);
-                }
-            }
-        }
-        let mut mp = self.mempool.lock().unwrap();
-        for id in usang {
-            mp.remove(&id);
-        }
+        Ok(block)
     }
 
     pub async fn process(&self) -> ProcessReport {
+        let _w = self.write_lock.lock().await;
         let mut report = ProcessReport::default();
         let mut blok_baru: Vec<Block> = Vec::new();
 
@@ -261,7 +375,7 @@ impl Node {
                 let nonce = i64::try_from(tx.nonce).unwrap_or(i64::MAX);
 
                 if nonce <= state.nonce {
-                    self.mempool.lock().unwrap().remove(&tx.tx_id);
+                    self.drop_mempool(&tx.tx_id).await;
                     report.dibuang.push(tx.tx_id);
                     continue;
                 }
@@ -271,21 +385,22 @@ impl Node {
                     continue;
                 }
 
-                match self.ledger.execute_tx(&tx).await {
-                    Ok(()) => {
-                        self.mempool.lock().unwrap().remove(&tx.tx_id);
-                        if let Some(b) = self.record_block(tx.clone()) {
-                            blok_baru.push(b);
-                        }
+                match self.execute_and_commit(&tx).await {
+                    Ok(Some(b)) => {
+                        blok_baru.push(b);
                         report.executed.push(tx.tx_id);
                         progress = true;
                     }
-                    Err(e) => {
-                        self.mempool.lock().unwrap().remove(&tx.tx_id);
+                    Ok(None) => {
+                        report.executed.push(tx.tx_id);
+                        progress = true;
+                    }
+                    Err(reason) => {
+                        self.drop_mempool(&tx.tx_id).await;
                         tertahan.insert(tx.sender.clone());
                         report.ditolak.push(Rejected {
                             tx_id: tx.tx_id,
-                            reason: e.to_string(),
+                            reason,
                         });
                     }
                 }
@@ -296,13 +411,76 @@ impl Node {
             }
         }
 
-        // Siarkan blok yang terbentuk, setelah semua kunci dilepas, berurutan sesuai index.
         for b in blok_baru {
             self.broadcast(Message::Block { block: b }, None);
         }
 
         report.menunggu = self.mempool_ids();
         report
+    }
+
+    /// Menerapkan rantai dari node lain. Semua blok dan perubahan saldo ditulis dalam
+    /// satu transaksi database; jika ada yang gagal, tidak ada yang tersimpan.
+    pub async fn sync_from(&self, blocks: Vec<Block>) -> Result<bool, SyncError> {
+        let _w = self.write_lock.lock().await;
+        let local = self.chain();
+        let pending_len = self.pending_block_len();
+
+        let cand = match sinkronkan(&self.authority, &local, pending_len, blocks)? {
+            None => return Ok(false),
+            Some(c) => c,
+        };
+        let baru: Vec<Block> = cand.blocks()[local.len()..].to_vec();
+
+        let mut db = self
+            .ledger
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| SyncError::Db(e.to_string()))?;
+
+        for b in &baru {
+            for tx in &b.txs {
+                self.ledger
+                    .execute_tx_in(&mut db, tx)
+                    .await
+                    .map_err(|e| SyncError::Tx(e.to_string()))?;
+            }
+            sqlx::query(
+                "INSERT INTO blocks (idx, previous_hash, proposer, hash, txs) VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(b.index as i64)
+            .bind(&b.previous_hash)
+            .bind(&b.proposer)
+            .bind(&b.hash)
+            .bind(to_json(&b.txs).map_err(SyncError::Db)?)
+            .execute(&mut *db)
+            .await
+            .map_err(|e| SyncError::Db(e.to_string()))?;
+        }
+
+        let stale: Vec<(String,)> = sqlx::query_as(
+            "DELETE FROM mempool m USING accounts a
+             WHERE m.sender = a.id AND m.nonce <= a.nonce
+             RETURNING m.tx_id",
+        )
+        .fetch_all(&mut *db)
+        .await
+        .map_err(|e| SyncError::Db(e.to_string()))?;
+
+        sqlx::query("DELETE FROM pending")
+            .execute(&mut *db)
+            .await
+            .map_err(|e| SyncError::Db(e.to_string()))?;
+
+        db.commit().await.map_err(|e| SyncError::Db(e.to_string()))?;
+
+        *self.chain.lock().unwrap() = cand;
+        let mut mp = self.mempool.lock().unwrap();
+        for (id,) in stale {
+            mp.remove(&id);
+        }
+        Ok(true)
     }
 
     pub async fn run(self: Arc<Self>, listener: TcpListener, peers: Vec<String>) {
@@ -466,9 +644,6 @@ impl Node {
         }
     }
 
-    /// Blok baru dari peer. Jika tepat menyambung ke rantai lokal, diverifikasi lewat jalur
-    /// sinkronisasi yang sama. Jika index melompat, minta rantai penuh. Blok yang sudah dimiliki diabaikan.
-    /// Blok yang diterima dan valid diteruskan ke peer lain selain pengirimnya.
     async fn receive_block(&self, peer: &str, block: Block, out: &mpsc::UnboundedSender<Message>) {
         let local_len = self.chain().len() as u64;
         if block.index < local_len {

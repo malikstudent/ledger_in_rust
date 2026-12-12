@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
@@ -19,15 +20,32 @@ use crate::signatures::SignedTx;
 
 pub const DEFAULT_BLOCK_SIZE: usize = 5;
 pub const PROTOCOL_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 6;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 const DUPLICATE_RECONNECT_DELAY: Duration = Duration::from_secs(10);
 
+/// Sidik jari konfigurasi. Node dengan sidik jari berbeda tidak bertukar data.
+pub fn config_fingerprint(block_size: usize, authority: &Authority) -> String {
+    let input = format!(
+        "v{}|bs{}|val{}|gen{}",
+        PROTOCOL_VERSION,
+        block_size,
+        authority.validators().join(","),
+        genesis_block().hash
+    );
+    hex::encode(Sha256::digest(input.as_bytes()))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "UPPERCASE")]
 pub enum Message {
-    Hello { node_id: String, version: u32 },
+    Hello {
+        node_id: String,
+        version: u32,
+        fingerprint: String,
+    },
     Sync { txs: Vec<SignedTx> },
     Tx { tx: SignedTx },
     Block { block: Block },
@@ -88,15 +106,30 @@ fn to_json<T: Serialize>(v: &T) -> Result<String, String> {
 
 impl Node {
     pub fn new(node_id: &str, ledger: Ledger) -> Self {
-        Self::with_config(node_id, ledger, DEFAULT_BLOCK_SIZE, Authority::new(vec![node_id.to_string()]))
+        Self::with_config(
+            node_id,
+            ledger,
+            DEFAULT_BLOCK_SIZE,
+            Authority::new(vec![node_id.to_string()]),
+        )
     }
 
     pub fn with_block_size(node_id: &str, ledger: Ledger, block_size: usize) -> Self {
-        Self::with_config(node_id, ledger, block_size, Authority::new(vec![node_id.to_string()]))
+        Self::with_config(
+            node_id,
+            ledger,
+            block_size,
+            Authority::new(vec![node_id.to_string()]),
+        )
     }
 
     /// Node baru dengan rantai dari genesis, tanpa membaca database.
-    pub fn with_config(node_id: &str, ledger: Ledger, block_size: usize, authority: Authority) -> Self {
+    pub fn with_config(
+        node_id: &str,
+        ledger: Ledger,
+        block_size: usize,
+        authority: Authority,
+    ) -> Self {
         Node {
             node_id: node_id.to_string(),
             ledger,
@@ -111,8 +144,8 @@ impl Node {
         }
     }
 
-    /// Memuat rantai, pending, dan mempool dari database. Rantai yang tersimpan
-    /// diperiksa ulang; jika tidak valid, node menolak start.
+    /// Memuat rantai, pending, dan mempool dari database. Menolak start jika
+    /// skema database lebih baru dari binary, atau rantai tersimpan tidak valid.
     pub async fn load(
         node_id: &str,
         ledger: Ledger,
@@ -120,6 +153,15 @@ impl Node {
         authority: Authority,
     ) -> Result<Node, sqlx::Error> {
         let pool = ledger.pool().clone();
+
+        let (versi,): (i64,) = sqlx::query_as("SELECT version FROM schema_info WHERE id = 1")
+            .fetch_one(&pool)
+            .await?;
+        if versi > SCHEMA_VERSION as i64 {
+            return Err(sqlx::Error::Protocol(format!(
+                "skema database {versi} lebih baru dari binary ({SCHEMA_VERSION})"
+            )));
+        }
 
         let rows: Vec<(i64, String, String, String, String)> = sqlx::query_as(
             "SELECT idx, previous_hash, proposer, hash, txs FROM blocks ORDER BY idx",
@@ -129,8 +171,8 @@ impl Node {
 
         let mut blocks = vec![genesis_block()];
         for (idx, previous_hash, proposer, hash, txs) in rows {
-            let txs: Vec<SignedTx> = serde_json::from_str(&txs)
-                .map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+            let txs: Vec<SignedTx> =
+                serde_json::from_str(&txs).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
             blocks.push(Block {
                 index: idx as u64,
                 previous_hash,
@@ -144,15 +186,18 @@ impl Node {
             .validate_with(&authority)
             .map_err(|e| sqlx::Error::Protocol(format!("rantai di database tidak valid: {e}")))?;
 
-        let pend_rows: Vec<(String,)> =
-            sqlx::query_as("SELECT data FROM pending ORDER BY seq").fetch_all(&pool).await?;
+        let pend_rows: Vec<(String,)> = sqlx::query_as("SELECT data FROM pending ORDER BY seq")
+            .fetch_all(&pool)
+            .await?;
         let pending = pend_rows
             .iter()
             .map(|(s,)| parse_tx(s))
             .collect::<Result<Vec<_>, _>>()?;
 
         let mp_rows: Vec<(String,)> =
-            sqlx::query_as("SELECT data FROM mempool ORDER BY nonce, tx_id").fetch_all(&pool).await?;
+            sqlx::query_as("SELECT data FROM mempool ORDER BY nonce, tx_id")
+                .fetch_all(&pool)
+                .await?;
         let mut mempool = Mempool::default();
         for (s,) in &mp_rows {
             mempool.restore(parse_tx(s)?);
@@ -208,6 +253,10 @@ impl Node {
         self.mempool.lock().unwrap().all()
     }
 
+    fn fingerprint(&self) -> String {
+        config_fingerprint(self.block_size, &self.authority)
+    }
+
     pub async fn state_digest(&self) -> Result<String, sqlx::Error> {
         let tip = self
             .chain()
@@ -227,7 +276,7 @@ impl Node {
     }
 
     async fn persist_mempool(&self, tx: &SignedTx) -> Result<(), sqlx::Error> {
-        let data = to_json(tx).map_err(|e| sqlx::Error::Protocol(e))?;
+        let data = to_json(tx).map_err(sqlx::Error::Protocol)?;
         sqlx::query(
             "INSERT INTO mempool (tx_id, sender, nonce, data) VALUES ($1, $2, $3, $4)
              ON CONFLICT (tx_id) DO NOTHING",
@@ -279,11 +328,14 @@ impl Node {
         Ok(added)
     }
 
-    /// Mengeksekusi satu transaksi dan menulis perubahannya dalam satu transaksi database:
-    /// saldo, executed_txs, mempool, pending, dan blok jika buffer penuh.
-    /// Ok(Some(blok)) jika blok baru terbentuk di node ini.
+    /// Mengeksekusi satu transaksi dan menulis perubahannya dalam satu transaksi database.
     async fn execute_and_commit(&self, tx: &SignedTx) -> Result<Option<Block>, String> {
-        let mut db = self.ledger.pool().begin().await.map_err(|e| e.to_string())?;
+        let mut db = self
+            .ledger
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| e.to_string())?;
 
         self.ledger
             .execute_tx_in(&mut db, tx)
@@ -310,7 +362,11 @@ impl Node {
         let block = if pending_now.len() >= self.block_size
             && self.authority.proposer_for(index_berikut) == self.node_id
         {
-            let b = self.chain.lock().unwrap().next_block(&self.node_id, pending_now.clone());
+            let b = self
+                .chain
+                .lock()
+                .unwrap()
+                .next_block(&self.node_id, pending_now.clone());
             sqlx::query(
                 "INSERT INTO blocks (idx, previous_hash, proposer, hash, txs) VALUES ($1, $2, $3, $4, $5)",
             )
@@ -355,7 +411,8 @@ impl Node {
         loop {
             let mut progress = false;
             let mut kandidat = self.mempool_all();
-            kandidat.sort_by(|a, b| (a.sender.as_str(), a.nonce).cmp(&(b.sender.as_str(), b.nonce)));
+            kandidat
+                .sort_by(|a, b| (a.sender.as_str(), a.nonce).cmp(&(b.sender.as_str(), b.nonce)));
 
             let mut tertahan: HashSet<String> = HashSet::new();
 
@@ -473,7 +530,9 @@ impl Node {
             .await
             .map_err(|e| SyncError::Db(e.to_string()))?;
 
-        db.commit().await.map_err(|e| SyncError::Db(e.to_string()))?;
+        db.commit()
+            .await
+            .map_err(|e| SyncError::Db(e.to_string()))?;
 
         *self.chain.lock().unwrap() = cand;
         let mut mp = self.mempool.lock().unwrap();
@@ -527,15 +586,25 @@ impl Node {
         let hello = Message::Hello {
             node_id: self.node_id.clone(),
             version: PROTOCOL_VERSION,
+            fingerprint: self.fingerprint(),
         };
         if write_msg(&mut wr, &hello).await.is_err() {
             return Outcome::Closed;
         }
 
         let peer = match read_msg(&mut reader).await {
-            Some(Message::Hello { node_id, version })
-                if version == PROTOCOL_VERSION && node_id != self.node_id =>
-            {
+            Some(Message::Hello {
+                node_id,
+                version,
+                fingerprint,
+            }) if version == PROTOCOL_VERSION && node_id != self.node_id => {
+                if fingerprint != self.fingerprint() {
+                    eprintln!(
+                        "[{}] peer {} ditolak: fingerprint konfigurasi berbeda",
+                        self.node_id, node_id
+                    );
+                    return Outcome::Rejected;
+                }
                 node_id
             }
             _ => return Outcome::Rejected,
@@ -658,7 +727,10 @@ impl Node {
         match self.sync_from(kandidat.blocks().to_vec()).await {
             Ok(true) => self.broadcast(Message::Block { block }, Some(peer)),
             Ok(false) => {}
-            Err(e) => eprintln!("[{}] blok {} dari {peer} ditolak: {e}", self.node_id, block.index),
+            Err(e) => eprintln!(
+                "[{}] blok {} dari {peer} ditolak: {e}",
+                self.node_id, block.index
+            ),
         }
     }
 

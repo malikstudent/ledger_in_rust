@@ -4,6 +4,7 @@ use std::sync::{Arc, MutexGuard};
 use std::time::Duration;
 
 use ledger_in_rust::auth::create_signed_tx;
+use ledger_in_rust::consensus::Authority;
 use ledger_in_rust::ledger::Ledger;
 use ledger_in_rust::p2p::Node;
 use ledger_in_rust::signatures::SignedTx;
@@ -37,7 +38,7 @@ async fn node(id: &str, pool: &PgPool) -> (Arc<Node>, TcpListener, String) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     (
-        Arc::new(Node::new(id, Ledger::new(pool.clone()))),
+        Arc::new(Node::with_config(id, Ledger::new(pool.clone()), 5, Authority::new(vec!["node1".into(), "node2".into(), "node3".into()]))),
         listener,
         addr,
     )

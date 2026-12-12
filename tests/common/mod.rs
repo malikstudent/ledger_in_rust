@@ -23,6 +23,10 @@ async fn kosongkan(pool: &PgPool) {
         .execute(pool)
         .await
         .expect("reset minted gagal");
+    sqlx::query("UPDATE schema_info SET version = 6 WHERE id = 1")
+        .execute(pool)
+        .await
+        .expect("reset schema_info gagal");
 }
 
 pub async fn pool_bersih(max_conn: u32) -> (MutexGuard<'static, ()>, PgPool, String) {

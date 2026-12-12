@@ -688,6 +688,12 @@ impl Node {
         }
     }
 
+    /// Mengirim satu pesan dari peer ke node ini, seolah datang dari jaringan.
+    /// Balasan node dikirim ke `out`. Dipakai tes dan tidak mengubah perilaku.
+    pub async fn deliver(&self, peer: &str, msg: Message, out: &mpsc::UnboundedSender<Message>) {
+        self.handle(peer, out, msg).await
+    }
+
     async fn handle(&self, peer: &str, out: &mpsc::UnboundedSender<Message>, msg: Message) {
         match msg {
             Message::Tx { tx } => self.receive_tx(peer, tx).await,

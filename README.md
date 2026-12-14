@@ -104,7 +104,7 @@ Server HTTP berhenti dengan graceful shutdown saat menerima Ctrl+C atau SIGTERM.
 
 ## GitHub Actions: variables dan secrets
 
-Frontend statis diterbitkan ke Cloudflare Pages. Tiga node dan PostgreSQL berjalan di devsec; GitHub Actions menghubungi devsec melalui Tailscale dan SSH sebagai user `ledger_rust`. Buat GitHub **Environment** bernama `devsec`, lalu taruh credential deploy di **Environment secrets** dan nilai publik di **Environment variables**.
+Frontend HTML/JavaScript diterbitkan sebagai static assets ke Cloudflare Worker `spring-frog-618d` (`workers.dev`). Tiga node dan PostgreSQL berjalan di devsec; GitHub Actions menghubungi devsec melalui Tailscale dan SSH sebagai user `ledger_rust`. Buat GitHub **Environment** bernama `devsec`, lalu taruh credential deploy di **Environment secrets** dan nilai publik di **Environment variables**.
 
 | Environment secret | Isi |
 | --- | --- |
@@ -112,12 +112,12 @@ Frontend statis diterbitkan ke Cloudflare Pages. Tiga node dan PostgreSQL berjal
 | `DATABASE_URL_RS1`, `DATABASE_URL_RS2`, `DATABASE_URL_RS3` | URL database lengkap dengan password unik per node. Host Compose yang benar adalah `pg1`, `pg2`, dan `pg3`; workflow mengambil password dari URL. |
 | `TS_OAUTH_CLIENT_ID`, `TS_OAUTH_SECRET` | OAuth credential Tailscale untuk menghubungkan runner GitHub sementara ke tailnet. |
 | `DEVSEC_SSH_KEY` | Private SSH key untuk user deploy `ledger_rust`. |
-| `CLOUDFLARE_API_TOKEN` | API token Cloudflare dengan izin Account → Cloudflare Pages → Edit. |
-| `CLOUDFLARE_ACCOUNT_ID` | Account ID Cloudflare pemilik Pages project. |
+| `CLOUDFLARE_API_TOKEN` | API token dengan izin Workers Scripts → Edit (Workers Editor) untuk Worker yang sudah ada. |
+| `CLOUDFLARE_ACCOUNT_ID` | Account ID Cloudflare pemilik Worker. |
 
 `GITHUB_TOKEN` **tidak perlu dibuat manual**. Workflow membangun image di runner GitHub lalu mengirimkannya langsung ke devsec melalui SSH di Tailscale, jadi deploy backend tidak memerlukan GHCR.
 
-Secret `CF_ACCESS_CLIENT_ID` dan `CF_ACCESS_CLIENT_SECRET` tidak dipakai oleh rancangan ini; keduanya hanya untuk policy Cloudflare Access. Akses SSH deploy memakai Tailscale. Publikasi Pages memakai `CLOUDFLARE_API_TOKEN` dan `CLOUDFLARE_ACCOUNT_ID`, credential Cloudflare yang berbeda.
+Secret `CF_ACCESS_CLIENT_ID` dan `CF_ACCESS_CLIENT_SECRET` tidak dipakai oleh rancangan ini; keduanya hanya untuk policy Cloudflare Access. Akses SSH deploy memakai Tailscale. Publikasi Worker memakai `CLOUDFLARE_API_TOKEN` dan `CLOUDFLARE_ACCOUNT_ID`, credential Cloudflare yang berbeda.
 
 ### Membuat secrets dan menghubungkan layanan
 
@@ -125,21 +125,21 @@ Secret `CF_ACCESS_CLIENT_ID` dan `CF_ACCESS_CLIENT_SECRET` tidak dipakai oleh ra
 2. Di Tailscale Admin Console, buat OAuth client berizin membuat auth keys. Izinkan tag `tag:ci` untuk client itu dan buat ACL agar `tag:ci` dapat SSH ke devsec. Simpan ID dan secret ke `TS_OAUTH_CLIENT_ID` serta `TS_OAUTH_SECRET`. Workflow membuat koneksi tailnet sementara; SSH ke devsec tidak lewat Cloudflare Access.
 3. Buat key deploy: `ssh-keygen -t ed25519 -C ledger-rust-github-deploy -N '' -f ledger_rust_deploy_key`. Pasang public key di `/home/ledger_rust/.ssh/authorized_keys` dan seluruh private key ke `DEVSEC_SSH_KEY`. Key tanpa passphrase dipakai oleh job non-interaktif.
 4. Buat akun server sekali melalui [bootstrap_devsec_ledger_rust.sh](/home/iknowhoami/Project/ledger_in_rust/scripts/bootstrap_devsec_ledger_rust.sh). Skrip menyiapkan user dan group `ledger_rust`, key SSH, serta Docker rootless tanpa menambahkannya ke group `sudo` atau `docker`. File bootstrap dan public key sudah disalin ke devsec; jalankan `sudo bash /tmp/bootstrap_devsec_ledger_rust.sh /tmp/ledger_rust_deploy_key.pub` dari SSH devsec.
-5. Buat Cloudflare Pages project dengan Direct Upload dan set production branch ke `main`. Simpan nama project persis sebagai variable `CLOUDFLARE_PAGES_PROJECT`. Buat API token berizin Cloudflare Pages Edit dan simpan beserta Account ID. Workflow mengirim HTML/JavaScript statis memakai Wrangler sesuai [panduan Cloudflare](https://developers.cloudflare.com/pages/how-to/use-direct-upload-with-continuous-integration/).
-6. Pada Cloudflare Tunnel yang sudah aktif, buat Published application route hostname API menuju `http://localhost:18091` di devsec. Simpan origin website Pages production di `LEDGER_WEB_ORIGIN` dan HTTPS origin API tunnel di `LEDGER_API_BASE_URL`.
+5. Buat atau pilih Worker static assets di Cloudflare. Nama pada screenshot adalah `spring-frog-618d`; simpan nama Worker persis itu di variable `CLOUDFLARE_PAGES_PROJECT` (nama variable lama yang workflow masih gunakan). Buat API token dengan izin Workers Scripts Edit dan simpan beserta Account ID. Workflow mengirim HTML/JavaScript dengan `wrangler deploy --assets` ke Worker tersebut.
+6. Pada Cloudflare Tunnel yang sudah aktif, buat Published application route hostname API menuju `http://localhost:18091` di devsec. Simpan origin website Worker (`https://spring-frog-618d.almalikakbaradly.workers.dev`) di `LEDGER_WEB_ORIGIN` dan HTTPS origin API tunnel di `LEDGER_API_BASE_URL`.
 
 UI meminta `OPERATOR_TOKEN` hanya saat membuat genesis atau meminta validator memproses transaksi. Jangan bagikan token itu kepada penguji publik. Secret runtime hanya disimpan di GitHub; workflow mengirimkannya lewat SSH lalu menulis file `.env` terbatas di home user deploy untuk Compose.
 
-Workflow di `.github/workflows/ci-cd.yml` menjalankan tes pada pull request. Push ke `develop` membangun image backend, mengirim dan menjalankannya di devsec melalui SSH di Tailscale, lalu mengunggah file statis ke Cloudflare Pages production branch `main`. `workflow_dispatch` melakukan urutan deploy yang sama.
+Workflow di `.github/workflows/ci-cd.yml` menjalankan tes pada pull request. Push ke `develop` membangun image backend, mengirim dan menjalankannya di devsec melalui SSH di Tailscale, lalu mengunggah file statis ke Cloudflare Worker melalui Wrangler. `workflow_dispatch` melakukan urutan deploy yang sama.
 
 Simpan nilai publik berikut sebagai GitHub Environment variables:
 
 | Variable | Isi |
 | --- | --- |
 | `DEVSEC_TAILSCALE_HOST` | Tailscale IP devsec yang saat ini dipakai alias `sshdev`: `100.66.213.28`. |
-| `LEDGER_WEB_ORIGIN` | Origin website Pages production, tanpa slash akhir. |
+| `LEDGER_WEB_ORIGIN` | Origin website Worker, tanpa slash akhir. |
 | `LEDGER_API_BASE_URL` | HTTPS origin hostname API Cloudflare Tunnel, tanpa slash akhir. |
-| `CLOUDFLARE_PAGES_PROJECT` | Nama Pages project. |
+| `CLOUDFLARE_PAGES_PROJECT` | Nama Worker static assets (variable ini masih dipakai workflow). |
 
 Untuk demo lokal, `docker-compose.p8.yml` tetap memakai kredensial lokal. Jangan gunakan nilai demo tersebut di server publik.
 

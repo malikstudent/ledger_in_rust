@@ -113,6 +113,7 @@ jobs:
                           f"{name} must target ledger@pg{index}:5432/ledger "
                           "and use a URL-safe password (hex is recommended)"
                       )
+                  print(f"::add-mask::{password}")
                   env_file.write(f"POSTGRES_PASSWORD_RS{index}={password}\n")
           PY
       - name: Require deployment secrets
@@ -219,5 +220,5 @@ jobs:
           mkdir -p dist
           cp web/index.html web/app.js dist/
           printf 'window.LEDGER_API_BASE_URL = "%s";\n' "$LEDGER_API_BASE_URL" > dist/config.js
-      - name: Deploy static site to Cloudflare Pages
-        run: npx --yes wrangler@4 pages deploy dist --project-name "$CLOUDFLARE_PAGES_PROJECT" --branch main --commit-hash "$GITHUB_SHA"
+      - name: Deploy static assets to Cloudflare Worker
+        run: npx --yes wrangler@4 deploy --name "$CLOUDFLARE_PAGES_PROJECT" --assets ./dist --compatibility-date 2026-12-14

@@ -67,7 +67,6 @@ jobs:
     environment: devsec
     permissions:
       contents: read
-      packages: write
     env:
       DATABASE_URL_RS1: ${{ secrets.DATABASE_URL_RS1 }}
       DATABASE_URL_RS2: ${{ secrets.DATABASE_URL_RS2 }}
@@ -130,18 +129,14 @@ jobs:
           test -n "$TS_OAUTH_CLIENT_ID"
           test -n "$TS_OAUTH_SECRET"
           test -n "$DEVSEC_TAILSCALE_HOST"
-      - name: Build and publish immutable images to GHCR
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build immutable images for direct transfer to devsec
         run: |
-          owner="$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
-          node_image="ghcr.io/$owner/ledger-in-rust-node:$GITHUB_SHA"
-          web_image="ghcr.io/$owner/ledger-in-rust-web:$GITHUB_SHA"
-          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          node_image="ledger-in-rust-node:$GITHUB_SHA"
+          web_image="ledger-in-rust-web:$GITHUB_SHA"
           docker build --tag "$node_image" .
           docker build --file Dockerfile.web --tag "$web_image" .
-          docker push "$node_image"
-          docker push "$web_image"
+          docker save "$node_image" | gzip -1 > "$RUNNER_TEMP/node-image.tar.gz"
+          docker save "$web_image" | gzip -1 > "$RUNNER_TEMP/web-image.tar.gz"
           echo "NODE_IMAGE=$node_image" >> "$GITHUB_ENV"
           echo "WEB_IMAGE=$web_image" >> "$GITHUB_ENV"
       - name: Configure SSH
@@ -166,6 +161,8 @@ jobs:
             "mkdir -p '$DEPLOY_DIR' && chmod 700 '$DEPLOY_DIR'"
           scp compose.staging.yaml \
             "devsec:$DEPLOY_DIR/compose.staging.yaml"
+          scp "$RUNNER_TEMP/node-image.tar.gz" "$RUNNER_TEMP/web-image.tar.gz" \
+            "devsec:$DEPLOY_DIR/"
           umask 077
           cat > "$RUNNER_TEMP/ledger.env" <<EOF
           NODE_IMAGE=$NODE_IMAGE
@@ -183,16 +180,12 @@ jobs:
           scp "$RUNNER_TEMP/ledger.env" \
             "devsec:$DEPLOY_DIR/.env"
           rm -f "$RUNNER_TEMP/ledger.env"
-      - name: Login to GHCR on devsec and deploy
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Load images and deploy on devsec
         run: |
           remote_uid="$(ssh devsec id -u)"
           remote_docker_host="unix:///run/user/${remote_uid}/docker.sock"
-          printf '%s' "$GHCR_TOKEN" | ssh devsec \
-            "DOCKER_HOST='$remote_docker_host' docker login ghcr.io -u '$GITHUB_ACTOR' --password-stdin"
           ssh devsec \
-            "set -eu; export DOCKER_HOST='$remote_docker_host'; trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT; cd '$DEPLOY_DIR'; chmod 600 .env; docker compose --env-file .env -f compose.staging.yaml pull; docker compose --env-file .env -f compose.staging.yaml up -d --remove-orphans"
+            "set -eu; export DOCKER_HOST='$remote_docker_host'; cd '$DEPLOY_DIR'; gzip -dc node-image.tar.gz | docker load; gzip -dc web-image.tar.gz | docker load; rm -f node-image.tar.gz web-image.tar.gz; chmod 600 .env; docker compose --env-file .env -f compose.staging.yaml up -d --remove-orphans"
       - name: Verify devsec deployment
         run: |
           remote_uid="$(ssh devsec id -u)"

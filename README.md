@@ -115,7 +115,7 @@ Frontend statis diterbitkan ke Cloudflare Pages. Tiga node dan PostgreSQL berjal
 | `CLOUDFLARE_API_TOKEN` | API token Cloudflare dengan izin Account → Cloudflare Pages → Edit. |
 | `CLOUDFLARE_ACCOUNT_ID` | Account ID Cloudflare pemilik Pages project. |
 
-`GITHUB_TOKEN` **tidak perlu dibuat manual**. GitHub membuat token per job dan workflow memakainya untuk GHCR.
+`GITHUB_TOKEN` **tidak perlu dibuat manual**. Workflow membangun image di runner GitHub lalu mengirimkannya langsung ke devsec melalui SSH di Tailscale, jadi deploy backend tidak memerlukan GHCR.
 
 Secret `CF_ACCESS_CLIENT_ID` dan `CF_ACCESS_CLIENT_SECRET` tidak dipakai oleh rancangan ini; keduanya hanya untuk policy Cloudflare Access. Akses SSH deploy memakai Tailscale. Publikasi Pages memakai `CLOUDFLARE_API_TOKEN` dan `CLOUDFLARE_ACCOUNT_ID`, credential Cloudflare yang berbeda.
 
@@ -130,7 +130,7 @@ Secret `CF_ACCESS_CLIENT_ID` dan `CF_ACCESS_CLIENT_SECRET` tidak dipakai oleh ra
 
 UI meminta `OPERATOR_TOKEN` hanya saat membuat genesis atau meminta validator memproses transaksi. Jangan bagikan token itu kepada penguji publik. Secret runtime hanya disimpan di GitHub; workflow mengirimkannya lewat SSH lalu menulis file `.env` terbatas di home user deploy untuk Compose.
 
-Workflow di `.github/workflows/ci-cd.yml` menjalankan tes pada pull request. Push ke `develop` menerbitkan image backend, deploy ke devsec, lalu mengunggah file statis ke Cloudflare Pages production branch `main`. `workflow_dispatch` melakukan urutan deploy yang sama.
+Workflow di `.github/workflows/ci-cd.yml` menjalankan tes pada pull request. Push ke `develop` membangun image backend, mengirim dan menjalankannya di devsec melalui SSH di Tailscale, lalu mengunggah file statis ke Cloudflare Pages production branch `main`. `workflow_dispatch` melakukan urutan deploy yang sama.
 
 Simpan nilai publik berikut sebagai GitHub Environment variables:
 

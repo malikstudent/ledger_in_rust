@@ -214,6 +214,7 @@ jobs:
           test -n "$CLOUDFLARE_API_TOKEN"
           test -n "$CLOUDFLARE_ACCOUNT_ID"
           test -n "$CLOUDFLARE_PAGES_PROJECT"
+          LEDGER_API_BASE_URL="${LEDGER_API_BASE_URL%/}"
           [[ "$LEDGER_API_BASE_URL" =~ ^https://[A-Za-z0-9.-]+$ ]]
           mkdir -p dist
           cp web/index.html web/app.js dist/

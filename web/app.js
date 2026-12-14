@@ -9,6 +9,9 @@ const WALLET_STORE_NAME = "wallets";
 const NODES = ["rs1", "rs2", "rs3"];
 let wallet = null;
 let knownProfiles = new Map();
+let transactionPage = 1;
+const TRANSACTIONS_PER_PAGE = 10;
+const confirmingTransactions = new Set();
 
 function toHex(bytes) {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -171,15 +174,46 @@ async function refreshAccount() {
 async function refreshTransactions() {
   const { transactions } = await api("rs1/transactions");
   const list = byId("transactions"); list.replaceChildren();
+  const pageCount = Math.max(1, Math.ceil(transactions.length / TRANSACTIONS_PER_PAGE));
+  transactionPage = Math.min(transactionPage, pageCount);
+  const start = (transactionPage - 1) * TRANSACTIONS_PER_PAGE;
+  const visibleTransactions = transactions.slice(start, start + TRANSACTIONS_PER_PAGE);
+  byId("transactions-page").textContent = `Halaman ${transactionPage} dari ${pageCount} (${transactions.length} transaksi)`;
+  byId("transactions-previous").disabled = transactionPage <= 1;
+  byId("transactions-next").disabled = transactionPage >= pageCount;
   if (!transactions.length) { const item = document.createElement("li"); item.textContent = "Belum ada transaksi."; list.append(item); return; }
-  for (const tx of transactions) {
+  for (const tx of visibleTransactions) {
     const item = document.createElement("li");
     const sender = knownProfiles.get(tx.sender) ?? `akun ${tx.sender}`;
     const receiver = knownProfiles.get(tx.receiver) ?? `akun ${tx.receiver}`;
     const block = tx.block_index === null ? "" : `, blok ${tx.block_index}`;
-    item.textContent = `${sender} mengirim ${tx.amount} coin ke ${receiver} — status: ${tx.status}${block}`;
-    const addresses = document.createElement("small"); addresses.textContent = ` (${tx.sender} → ${tx.receiver})`;
-    item.append(addresses); list.append(item);
+    const labels = {
+      confirmed: "confirmed",
+      pending_confirmation: "menunggu konfirmasi kamu",
+      pending_validation: "menunggu validator / blok",
+    };
+    item.append(document.createTextNode(`${sender} mengirim ${tx.amount} coin ke ${receiver} — status: ${labels[tx.status] ?? tx.status}${block} (nonce ${tx.nonce ?? "?"}) `));
+    const addresses = document.createElement("small"); addresses.textContent = `(${tx.sender} → ${tx.receiver})`;
+    item.append(addresses);
+    if (tx.status === "pending_confirmation" && wallet?.address === tx.sender) {
+      const confirmButton = document.createElement("button");
+      confirmButton.type = "button";
+      confirmButton.textContent = confirmingTransactions.has(tx.tx_id) ? "Memproses konfirmasi…" : "Konfirmasi & teruskan ke validator";
+      confirmButton.disabled = confirmingTransactions.has(tx.tx_id);
+      confirmButton.addEventListener("click", async () => {
+        confirmingTransactions.add(tx.tx_id);
+        confirmButton.disabled = true;
+        confirmButton.textContent = "Memproses konfirmasi…";
+        try {
+          await api("rs1/tx/confirm", { method: "POST", body: { tx_id: tx.tx_id } });
+          byId("transfer-status").textContent = "Konfirmasi diterima. Saldo baru berubah setelah validator memasukkan transaksi ke blok.";
+          showError("");
+        } catch (error) { showError(error.message); }
+        finally { confirmingTransactions.delete(tx.tx_id); await refreshDashboard(); }
+      });
+      item.append(document.createTextNode(" "), confirmButton);
+    }
+    list.append(item);
   }
 }
 
@@ -275,6 +309,9 @@ byId("fund-wallet").addEventListener("click", async () => {
 });
 
 byId("send-transfer").addEventListener("click", async () => {
+  const button = byId("send-transfer");
+  if (button.disabled) return;
+  button.disabled = true;
   try {
     if (!wallet) throw new Error("Pulihkan wallet lebih dulu untuk menandatangani transaksi.");
     const receiver = byId("recipient").value;
@@ -284,12 +321,18 @@ byId("send-transfer").addEventListener("click", async () => {
     const account = await api(`rs1/accounts/${wallet.address}`);
     const tx = await signTransaction(receiver, amount, account.nonce + 1);
     byId("signed-transaction").textContent = JSON.stringify(tx, null, 2);
-    const state = await api("rs1/state");
-    const proposer = NODES[state.length % NODES.length];
-    await api(`${proposer}/tx/submit`, { method: "POST", body: tx });
-    byId("transfer-status").textContent = `Dikirim ke validator ${proposer}. Validator standby memprosesnya otomatis; status blok akan diperbarui.`;
+    await api("rs1/tx/stage", { method: "POST", body: tx });
+    byId("transfer-status").textContent = "Transaksi tersimpan sebagai pending. Saldo belum berubah; buka riwayat lalu tekan tombol konfirmasi untuk meneruskannya ke validator.";
     showError(""); await refreshDashboard();
   } catch (error) { showError(error.message); }
+  finally { button.disabled = !wallet; }
+});
+
+byId("transactions-previous").addEventListener("click", async () => {
+  if (transactionPage > 1) { transactionPage -= 1; await refreshTransactions(); }
+});
+byId("transactions-next").addEventListener("click", async () => {
+  transactionPage += 1; await refreshTransactions();
 });
 
 byId("refresh").addEventListener("click", () => { showError(""); refreshDashboard(); });

@@ -86,6 +86,8 @@ pub fn router_with_config(
         .route("/profiles", get(list_profiles).post(save_profile))
         .route("/profiles/:address", get(get_profile))
         .route("/tx/submit", post(submit))
+        .route("/tx/stage", post(stage_transaction))
+        .route("/tx/confirm", post(confirm_transaction))
         .route("/tx/process", post(process))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
@@ -254,21 +256,32 @@ async fn transactions(State(state): State<Arc<ApiState>>) -> Json<Value> {
     let mut seen = std::collections::HashSet::<String>::new();
     let mut rows = Vec::<Value>::new();
     let node = &state.node;
-    for block in node.chain().blocks().iter().rev() {
-        for tx in block.txs.iter().rev() {
-            if seen.insert(tx.tx_id.clone()) {
-                rows.push(json!({"tx_id":tx.tx_id,"sender":tx.sender,"receiver":tx.receiver,"amount":tx.amount,"status":"confirmed","block_index":block.index}));
-            }
+    let mut queued = node.mempool_transactions();
+    queued.sort_by(|a, b| {
+        node.is_staged(&b.tx_id)
+            .cmp(&node.is_staged(&a.tx_id))
+            .then_with(|| b.nonce.cmp(&a.nonce))
+    });
+    for tx in queued {
+        if seen.insert(tx.tx_id.clone()) {
+            let status = if node.is_staged(&tx.tx_id) {
+                "pending_confirmation"
+            } else {
+                "pending_validation"
+            };
+            rows.push(json!({"tx_id":tx.tx_id,"sender":tx.sender,"receiver":tx.receiver,"amount":tx.amount,"nonce":tx.nonce,"status":status,"block_index":null}));
         }
     }
     for tx in node.pending_transactions().iter().rev() {
         if seen.insert(tx.tx_id.clone()) {
-            rows.push(json!({"tx_id":tx.tx_id,"sender":tx.sender,"receiver":tx.receiver,"amount":tx.amount,"status":"pending_block","block_index":null}));
+            rows.push(json!({"tx_id":tx.tx_id,"sender":tx.sender,"receiver":tx.receiver,"amount":tx.amount,"nonce":tx.nonce,"status":"pending_validation","block_index":null}));
         }
     }
-    for tx in node.mempool_transactions() {
-        if seen.insert(tx.tx_id.clone()) {
-            rows.push(json!({"tx_id":tx.tx_id,"sender":tx.sender,"receiver":tx.receiver,"amount":tx.amount,"status":"mempool","block_index":null}));
+    for block in node.chain().blocks().iter().rev() {
+        for tx in block.txs.iter().rev() {
+            if seen.insert(tx.tx_id.clone()) {
+                rows.push(json!({"tx_id":tx.tx_id,"sender":tx.sender,"receiver":tx.receiver,"amount":tx.amount,"nonce":tx.nonce,"status":"confirmed","block_index":block.index}));
+            }
         }
     }
     Json(json!({"transactions":rows}))
@@ -554,6 +567,53 @@ async fn submit(
                 Json(json!({ "detail": e.to_string() })),
             )
         }
+    }
+}
+
+async fn stage_transaction(
+    State(state): State<Arc<ApiState>>,
+    Json(tx): Json<SignedTx>,
+) -> (StatusCode, Json<Value>) {
+    let tx_id = tx.tx_id.clone();
+    match state.node.stage(tx).await {
+        Ok(true) => (
+            StatusCode::ACCEPTED,
+            Json(json!({"tx_id":tx_id,"status":"pending_confirmation"})),
+        ),
+        Ok(false) => (
+            StatusCode::OK,
+            Json(json!({"tx_id":tx_id,"status":"already_known"})),
+        ),
+        Err(error @ AdmissionError::Db(_)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"detail":error.to_string()})),
+        ),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"detail":error.to_string()})),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct ConfirmTransaction {
+    tx_id: String,
+}
+
+async fn confirm_transaction(
+    State(state): State<Arc<ApiState>>,
+    Json(body): Json<ConfirmTransaction>,
+) -> (StatusCode, Json<Value>) {
+    match state.node.confirm_staged(&body.tx_id).await {
+        Ok(true) => (
+            StatusCode::ACCEPTED,
+            Json(json!({"tx_id":body.tx_id,"status":"pending_validation"})),
+        ),
+        Ok(false) => (
+            StatusCode::OK,
+            Json(json!({"tx_id":body.tx_id,"status":"pending_validation"})),
+        ),
+        Err(detail) => (StatusCode::NOT_FOUND, Json(json!({"detail":detail}))),
     }
 }
 

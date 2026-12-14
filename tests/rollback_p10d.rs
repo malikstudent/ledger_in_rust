@@ -31,16 +31,16 @@ async fn node_baru(id: &str, nama_db: &str) -> Arc<Node> {
 }
 
 #[tokio::test]
-async fn tertinggal_dengan_pending_tetap_bisa_menyusul() {
+async fn tertinggal_dengan_transaksi_disetujui_tetap_bisa_menyusul() {
     let _g = common::lock_db();
     let n1 = node_baru("rs1", "ledger_test_rs_n1").await;
     let n2 = node_baru("rs2", "ledger_test_rs_n2").await;
 
-    // n2 mengeksekusi nonce 1 sendiri (pending 1, belum jadi blok).
+    // n2 menyimpan nonce 1 di mempool, tetapi belum membuat blok.
     let tx1 = create_signed_tx("ed25519", &kunci(1), &alamat(2), 10, 1).unwrap();
     n2.submit(tx1.clone()).await.unwrap();
     n2.process().await;
-    assert_eq!(n2.pending_block_len(), 1);
+    assert_eq!(n2.mempool_len(), 1);
 
     // n1 membentuk dua blok dengan nonce 1 sampai 4.
     for nonce in 1..=4 {
@@ -50,11 +50,12 @@ async fn tertinggal_dengan_pending_tetap_bisa_menyusul() {
     n1.process().await;
     assert_eq!(n1.chain().len(), 3);
 
-    // n2 harus menerima rantai n1, membuang pending-nya, dan menyusul.
+    // n2 menerima rantai n1 dan membuang transaksi yang nonce-nya sudah tercakup.
     let diterapkan = n2.sync_from(n1.chain().blocks().to_vec()).await.unwrap();
     assert!(diterapkan);
     assert_eq!(n2.chain().len(), 3);
-    assert_eq!(n2.pending_block_len(), 0, "pending harus dibuang setelah sinkron");
+    assert_eq!(n2.pending_block_len(), 0);
+    assert_eq!(n2.mempool_len(), 0, "transaksi yang sudah tercakup harus dibuang");
     assert_eq!(
         n1.state_digest().await.unwrap(),
         n2.state_digest().await.unwrap()
@@ -86,19 +87,18 @@ async fn tidak_ada_eksekusi_ganda_setelah_sinkron() {
 }
 
 #[tokio::test]
-async fn transaksi_pending_yang_belum_masuk_rantai_kembali_ke_mempool() {
+async fn transaksi_mempool_dengan_nonce_yang_sudah_tercakup_dibuang() {
     let _g = common::lock_db();
     let n1 = node_baru("rs1", "ledger_test_rs_n1").await;
     let n2 = node_baru("rs2", "ledger_test_rs_n2").await;
 
-    // n2 mengeksekusi nonce 1 dan 2 (dengan block_size 2, ini membentuk blok sendiri
-    // hanya jika n2 bergiliran; di sini n2 bukan validator, jadi keduanya tetap pending).
+    // n2 bukan proposer, jadi transaksi yang disetujui tetap berada di mempool.
     for nonce in 1..=2 {
         let tx = create_signed_tx("ed25519", &kunci(1), &alamat(2), 10, nonce).unwrap();
         n2.submit(tx).await.unwrap();
     }
     n2.process().await;
-    assert_eq!(n2.pending_block_len(), 2);
+    assert_eq!(n2.mempool_len(), 2);
 
     // n1 membentuk blok 1 dengan nonce 1 dan 2 yang sama.
     for nonce in 1..=2 {

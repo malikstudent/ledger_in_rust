@@ -83,10 +83,12 @@ Untuk memilih identitas project dan port lain, isi `LEDGER_COMPOSE_PROJECT`, `RS
 | GET, POST | `/profiles` | Membaca daftar profil; mendaftarkan atau mengganti nama dengan bukti tanda tangan wallet |
 | GET | `/profiles/:address` | Membaca profil dan saldo akun |
 | GET | `/transactions` | Riwayat transaksi terkonfirmasi dan yang masih menunggu |
-| POST | `/tx/submit` | Memvalidasi dan memasukkan transaksi bertanda tangan |
+| POST | `/tx/submit` | Memvalidasi dan memasukkan transaksi bertanda tangan ke antrean validator |
+| POST | `/tx/stage` | Menahan transaksi dari UI sebelum konfirmasi pengguna |
+| POST | `/tx/confirm` | Mengonfirmasi transaksi tertahan agar disebarkan dan diproses validator |
 | POST | `/tx/process` | Memicu pemrosesan manual untuk operasi dan pengujian |
 
-`POST /profiles` membuat akun baru bersaldo nol dan menyimpan nama setelah memverifikasi tanda tangan wallet. Profil disimpan per node. Migrasi menyediakan akun penerima demo `Template user` dengan saldo nol. Validator memproses transaksi otomatis ketika transaksi masuk dan saat node pulih dengan transaksi tersimpan.
+`POST /profiles` membuat akun baru bersaldo nol dan menyimpan nama setelah memverifikasi tanda tangan wallet. Profil disimpan per node. Migrasi menyediakan akun penerima demo `Template user` dengan saldo nol. UI memakai `/tx/stage` untuk menyimpan transaksi bertanda tangan sebagai pending sampai pengguna menekan konfirmasi. Sebelum konfirmasi transaksi tidak disebarkan atau diproses dan saldo tidak berubah. Setelah dikonfirmasi, validator memasukkannya ke blok; perubahan saldo dan penyimpanan blok dilakukan dalam satu transaksi database. `confirmed` hanya dipakai untuk transaksi yang sudah tercatat dalam blok. Klien lain yang memakai `/tx/submit` langsung memasukkan transaksi signed ke antrean validator.
 
 `POST /accounts`, `POST /accounts/:id/fund`, dan `POST /tx/process` memerlukan header `Authorization: Bearer $OPERATOR_TOKEN`; tanpa token valid endpoint tersebut mengembalikan `401`. UI normal hanya menggunakan token untuk menambah saldo demo; tombol proses validator manual sudah dihapus.
 
@@ -104,7 +106,7 @@ Untuk memilih identitas project dan port lain, isi `LEDGER_COMPOSE_PROJECT`, `RS
 | `P2P_ADDR` | `0.0.0.0:6000` | Alamat bind P2P; jika tidak diisi, `P2P_PORT` dipakai |
 | `P2P_PORT` | `6000` | Port P2P kompatibel dengan Compose |
 | `DB_MAX_CONNECTIONS` | `10` | Maksimum koneksi PostgreSQL per node |
-| `BLOCK_SIZE` | `5` | Transaksi untuk membentuk satu blok |
+| `BLOCK_SIZE` | `5` | Batas maksimum transaksi yang dikumpulkan ke satu blok; blok dapat berisi lebih sedikit transaksi |
 | `VALIDATORS` | ID node sendiri | ID validator dipisahkan koma dengan urutan tetap |
 | `PEERS` | kosong | Alamat P2P peer dipisahkan koma, misalnya `rs2:6000,rs3:6000` |
 

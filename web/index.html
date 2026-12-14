@@ -42,7 +42,7 @@
       <label>Penerima <select id="recipient" disabled><option value="">Daftarkan atau muat profil lebih dulu</option></select></label>
       <label>Jumlah <input id="transfer-amount" type="number" min="1" step="1" value="10"></label>
       <button id="send-transfer" type="button" disabled>Tanda tangani dan kirim</button>
-      <p id="transfer-status" role="status" aria-live="polite">Validator standby. Transaksi yang masuk akan diproses otomatis.</p>
+      <p id="transfer-status" role="status" aria-live="polite">Kirim akan membuat transaksi menunggu konfirmasi. Saldo hanya berubah setelah transaksi masuk blok.</p>
       <details>
         <summary>Lihat data transaksi yang ditandatangani</summary>
         <pre id="signed-transaction">Belum ada transaksi.</pre>
@@ -57,8 +57,13 @@
 
     <section>
       <h2>Riwayat transaksi</h2>
-      <p>Nama pengirim dan penerima diambil dari profil; transaksi yang belum masuk blok tetap ditampilkan dengan statusnya.</p>
+      <p>Transaksi baru menunggu konfirmasi kamu. Setelah dikonfirmasi, validator memprosesnya; saldo baru berubah setelah masuk blok.</p>
       <ol id="transactions"></ol>
+      <nav aria-label="Halaman riwayat transaksi">
+        <button id="transactions-previous" type="button" disabled>Sebelumnya</button>
+        <span id="transactions-page">Halaman 1 dari 1</span>
+        <button id="transactions-next" type="button" disabled>Berikutnya</button>
+      </nav>
     </section>
 
     <section>

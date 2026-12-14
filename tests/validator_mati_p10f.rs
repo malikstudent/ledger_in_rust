@@ -23,7 +23,7 @@ fn authority() -> Authority {
 }
 
 #[tokio::test]
-async fn validator_yang_pulih_membuat_blok_dari_pending_selama_mati() {
+async fn validator_yang_pulih_membuat_blok_dari_mempool_selama_mati() {
     let _guard = common::lock_db();
     let pool1 = common::pool_db("ledger_test_rs_n1", 5).await;
     let pool2 = common::pool_db("ledger_test_rs_n2", 5).await;
@@ -45,12 +45,12 @@ async fn validator_yang_pulih_membuat_blok_dari_pending_selama_mati() {
         rs1.submit(tx).await.unwrap();
     }
     let report = rs1.process().await;
-    assert_eq!(report.executed.len(), 2);
-    assert_eq!(rs1.pending_block_len(), 2);
+    assert!(report.executed.is_empty(), "rs1 bukan proposer untuk blok indeks 1");
+    assert_eq!(rs1.mempool_len(), 2);
     assert_eq!(rs1.chain().len(), 1, "blok tidak boleh dibuat tanpa rs2");
 
-    // rs2 hidup kembali dalam keadaan kosong dan menerima replay transaksi pending
-    // yang dikirim sebagai bagian dari pesan SYNC saat koneksi terbentuk.
+    // rs2 hidup kembali dalam keadaan kosong dan menerima replay transaksi mempool
+    // dari peer saat koneksi terbentuk.
     let rs2 = Node::load("rs2", Ledger::new(pool2.clone()), 2, authority())
         .await
         .unwrap();
@@ -58,7 +58,7 @@ async fn validator_yang_pulih_membuat_blok_dari_pending_selama_mati() {
     rs2.deliver(
         "rs1",
         Message::Sync {
-            txs: rs1.pending_transactions(),
+            txs: rs1.mempool_transactions(),
         },
         &out_tx,
     )
@@ -88,7 +88,7 @@ async fn validator_yang_pulih_membuat_blok_dari_pending_selama_mati() {
 }
 
 #[tokio::test]
-async fn nonce_lompat_tidak_masuk_pending_sampai_nonce_sebelumnya_tiba() {
+async fn nonce_lompat_tetap_di_mempool_sampai_nonce_sebelumnya_tiba() {
     let _guard = common::lock_db();
     let pool = common::pool_db("ledger_test_rs_n1", 5).await;
     let ledger = Ledger::new(pool);

@@ -138,7 +138,8 @@ async fn processor_membuang_transaksi_usang() {
     node.ledger().execute_tx(&tx(1, 30)).await.unwrap();
 
     let report = node.process().await;
-    assert_eq!(report.dibuang.len(), 1);
+    assert_eq!(report.ditolak.len(), 1);
+    assert_eq!(report.ditolak[0].tx_id, tx(1, 30).tx_id);
     assert!(report.executed.is_empty());
     assert_eq!(node.mempool_len(), 0);
 }

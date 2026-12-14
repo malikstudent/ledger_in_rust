@@ -1,0 +1,4 @@
+ALTER TABLE mempool
+    ADD COLUMN IF NOT EXISTS approved BOOLEAN NOT NULL DEFAULT TRUE;
+
+UPDATE schema_info SET version = 8 WHERE id = 1;

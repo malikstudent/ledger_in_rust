@@ -116,7 +116,7 @@ async fn blok_terbentuk_otomatis_saat_mencapai_n() {
 }
 
 #[tokio::test]
-async fn sisa_di_bawah_n_tidak_hilang_dan_saldo_tetap_benar() {
+async fn sisa_di_bawah_batas_masuk_ke_blok_berikutnya() {
     let (_g, pool, _) = common::pool_bersih(5).await;
     let l = Ledger::new(pool);
     l.create_account(&alamat(0x01), 100).await.unwrap();
@@ -129,8 +129,8 @@ async fn sisa_di_bawah_n_tidak_hilang_dan_saldo_tetap_benar() {
     let report = node.process().await;
 
     assert_eq!(report.executed.len(), 3, "ketiga transaksi tereksekusi");
-    assert_eq!(node.chain().len(), 2, "hanya satu blok penuh yang terbentuk");
-    assert_eq!(node.pending_block_len(), 1, "satu transaksi menunggu blok berikutnya");
+    assert_eq!(node.chain().len(), 3, "dua blok terbentuk untuk tiga transaksi");
+    assert_eq!(node.pending_block_len(), 0, "tidak ada transaksi tertunda");
     assert_eq!(node.ledger().get_balance(&alamat(0x02)).await.unwrap(), Some(30));
     assert_eq!(node.ledger().check_invariant().await.unwrap(), (100, 100));
 }

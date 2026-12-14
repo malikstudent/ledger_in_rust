@@ -38,17 +38,17 @@ async fn node_baru(id: &str, nama_db: &str) -> Arc<Node> {
 }
 
 #[tokio::test]
-async fn tertinggal_mengeksekusi_ulang_otomatis_setelah_sinkron() {
+async fn transaksi_disetujui_tetap_di_mempool_setelah_sinkron() {
     let _g = common::lock_db();
     let n1 = node_baru("rs1", "ledger_test_rs_n1").await;
     let n2 = node_baru("rs2", "ledger_test_rs_n2").await;
 
-    // n2 mengeksekusi dua transaksi malik yang belum masuk blok.
+    // n2 menyimpan dua transaksi malik; rs2 belum menjadi proposer.
     for nonce in 1..=2 {
         n2.submit(tx(1, &alamat(2), 10, nonce)).await.unwrap();
     }
     n2.process().await;
-    assert_eq!(n2.ledger().get_balance(&alamat(1)).await.unwrap(), Some(80));
+    assert_eq!(n2.ledger().get_balance(&alamat(1)).await.unwrap(), Some(100));
 
     // n1 membentuk satu blok dari dua transaksi alice.
     for nonce in 1..=2 {
@@ -59,25 +59,25 @@ async fn tertinggal_mengeksekusi_ulang_otomatis_setelah_sinkron() {
 
     n2.sync_from(n1.chain().blocks().to_vec()).await.unwrap();
 
-    assert_eq!(n2.mempool_len(), 0, "transaksi malik harus dieksekusi ulang otomatis");
-    assert_eq!(n2.ledger().get_balance(&alamat(1)).await.unwrap(), Some(80));
-    assert_eq!(n2.ledger().get_nonce(&alamat(1)).await.unwrap(), Some(2));
-    assert_eq!(n2.ledger().get_balance(&alamat(2)).await.unwrap(), Some(40));
+    assert_eq!(n2.mempool_len(), 2, "transaksi malik menunggu giliran proposer");
+    assert_eq!(n2.ledger().get_balance(&alamat(1)).await.unwrap(), Some(100));
+    assert_eq!(n2.ledger().get_nonce(&alamat(1)).await.unwrap(), Some(0));
+    assert_eq!(n2.ledger().get_balance(&alamat(2)).await.unwrap(), Some(20));
     assert_eq!(n2.ledger().get_balance(&alamat(3)).await.unwrap(), Some(80));
     assert_eq!(n2.ledger().check_invariant().await.unwrap(), (200, 200));
 }
 
 #[tokio::test]
-async fn pending_banyak_pengirim_dikembalikan_dan_dieksekusi_ulang() {
+async fn sinkronisasi_membuang_nonce_lama_dan_mempertahankan_transaksi_lain() {
     let _g = common::lock_db();
     let n1 = node_baru("rs1", "ledger_test_rs_n1").await;
     let n2 = node_baru("rs2", "ledger_test_rs_n2").await;
 
-    // n2 mengeksekusi satu transaksi malik dan satu transaksi alice, keduanya pending.
+    // n2 menyimpan transaksi malik dan alice di mempool tanpa mengubah saldo.
     n2.submit(tx(1, &alamat(2), 10, 1)).await.unwrap();
     n2.submit(tx(3, &alamat(2), 5, 1)).await.unwrap();
     n2.process().await;
-    assert_eq!(n2.pending_block_len(), 2);
+    assert_eq!(n2.mempool_len(), 2);
 
     // n1 membentuk blok dengan dua transaksi malik. Transaksi alice tidak ada di rantai.
     for nonce in 1..=2 {
@@ -87,11 +87,11 @@ async fn pending_banyak_pengirim_dikembalikan_dan_dieksekusi_ulang() {
 
     n2.sync_from(n1.chain().blocks().to_vec()).await.unwrap();
 
-    assert_eq!(n2.mempool_len(), 0, "transaksi alice harus dieksekusi ulang, malik sudah tercakup");
+    assert_eq!(n2.mempool_len(), 1, "transaksi malik sudah tercakup; transaksi alice tetap menunggu");
     assert_eq!(n2.ledger().get_balance(&alamat(1)).await.unwrap(), Some(80));
     assert_eq!(n2.ledger().get_nonce(&alamat(1)).await.unwrap(), Some(2));
-    assert_eq!(n2.ledger().get_balance(&alamat(3)).await.unwrap(), Some(95));
-    assert_eq!(n2.ledger().get_nonce(&alamat(3)).await.unwrap(), Some(1));
-    assert_eq!(n2.ledger().get_balance(&alamat(2)).await.unwrap(), Some(25));
+    assert_eq!(n2.ledger().get_balance(&alamat(3)).await.unwrap(), Some(100));
+    assert_eq!(n2.ledger().get_nonce(&alamat(3)).await.unwrap(), Some(0));
+    assert_eq!(n2.ledger().get_balance(&alamat(2)).await.unwrap(), Some(20));
     assert_eq!(n2.ledger().check_invariant().await.unwrap(), (200, 200));
 }

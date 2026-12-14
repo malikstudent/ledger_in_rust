@@ -12,6 +12,8 @@ pub enum AdmissionError {
     NonceTerpakai { nonce: u64 },
     NonceGandaDiMempool { nonce: u64 },
     SaldoTersediaKurang { tersedia: i64, nominal: i64 },
+    NominalTidakValid,
+    TransferKeDiriSendiri,
     Db(String),
 }
 
@@ -27,6 +29,8 @@ impl fmt::Display for AdmissionError {
             AdmissionError::SaldoTersediaKurang { tersedia, nominal } => {
                 write!(f, "saldo tersedia {tersedia} kurang dari nominal {nominal}")
             }
+            AdmissionError::NominalTidakValid => write!(f, "nominal harus lebih dari 0"),
+            AdmissionError::TransferKeDiriSendiri => write!(f, "transfer ke diri sendiri"),
             AdmissionError::Db(e) => write!(f, "database: {e}"),
         }
     }
@@ -45,6 +49,12 @@ pub struct Mempool {
 
 impl Mempool {
     pub fn admit(&mut self, tx: SignedTx, pengirim: AccountState) -> Result<bool, AdmissionError> {
+        if tx.amount <= 0 {
+            return Err(AdmissionError::NominalTidakValid);
+        }
+        if tx.sender == tx.receiver {
+            return Err(AdmissionError::TransferKeDiriSendiri);
+        }
         if self.txs.contains_key(&tx.tx_id) {
             return Ok(false);
         }

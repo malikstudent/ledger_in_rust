@@ -46,11 +46,19 @@ pub enum Message {
         version: u32,
         fingerprint: String,
     },
-    Sync { txs: Vec<SignedTx> },
-    Tx { tx: SignedTx },
-    Block { block: Block },
+    Sync {
+        txs: Vec<SignedTx>,
+    },
+    Tx {
+        tx: SignedTx,
+    },
+    Block {
+        block: Block,
+    },
     ChainReq,
-    Chain { blocks: Vec<Block> },
+    Chain {
+        blocks: Vec<Block>,
+    },
     Ping,
     Pong,
 }
@@ -243,6 +251,23 @@ impl Node {
 
     pub fn mempool_ids(&self) -> Vec<String> {
         self.mempool.lock().unwrap().ids()
+    }
+
+    /// Transactions already executed locally but not yet committed to a block.
+    /// They are replayed to peers on reconnect so an offline scheduled proposer
+    /// can execute them and produce the missing block.
+    pub fn pending_transactions(&self) -> Vec<SignedTx> {
+        self.pending.lock().unwrap().clone()
+    }
+
+    fn transactions_to_share(&self) -> Vec<SignedTx> {
+        let mut by_id: std::collections::BTreeMap<String, SignedTx> = self
+            .mempool_all()
+            .into_iter()
+            .chain(self.pending_transactions())
+            .map(|tx| (tx.tx_id.clone(), tx))
+            .collect();
+        std::mem::take(&mut by_id).into_values().collect()
     }
 
     pub fn peer_ids(&self) -> Vec<String> {
@@ -653,8 +678,8 @@ impl Node {
             }) if version == PROTOCOL_VERSION && node_id != self.node_id => {
                 if fingerprint != self.fingerprint() {
                     eprintln!(
-                        "[{}] peer {} ditolak: fingerprint konfigurasi berbeda",
-                        self.node_id, node_id
+                        "{}",
+                        serde_json::json!({"level":"warn","event":"peer_rejected","node":self.node_id,"peer":node_id,"reason":"configuration_fingerprint_mismatch"})
                     );
                     return Outcome::Rejected;
                 }
@@ -692,7 +717,7 @@ impl Node {
         });
 
         let _ = tx.send(Message::Sync {
-            txs: self.mempool_all(),
+            txs: self.transactions_to_share(),
         });
         let _ = tx.send(Message::ChainReq);
 
@@ -762,7 +787,10 @@ impl Node {
             }
             Message::Chain { blocks } => {
                 if let Err(e) = self.sync_from(blocks).await {
-                    eprintln!("[{}] rantai dari {peer} ditolak: {e}", self.node_id);
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({"level":"warn","event":"chain_rejected","node":self.node_id,"peer":peer,"reason":e.to_string()})
+                    );
                 }
             }
             Message::Ping => {
@@ -787,8 +815,8 @@ impl Node {
             Ok(true) => self.broadcast(Message::Block { block }, Some(peer)),
             Ok(false) => {}
             Err(e) => eprintln!(
-                "[{}] blok {} dari {peer} ditolak: {e}",
-                self.node_id, block.index
+                "{}",
+                serde_json::json!({"level":"warn","event":"block_rejected","node":self.node_id,"peer":peer,"index":block.index,"reason":e.to_string()})
             ),
         }
     }

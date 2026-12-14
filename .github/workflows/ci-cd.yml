@@ -1,0 +1,206 @@
+name: Ledger CI/CD
+
+on:
+  pull_request:
+  push:
+    branches: [develop, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ledger
+          POSTGRES_PASSWORD: ledger
+          POSTGRES_DB: ledger
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ledger -d ledger"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://ledger:ledger@localhost:5432/ledger
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      - name: Prepare node test databases
+        env:
+          PGPASSWORD: ledger
+        run: |
+          psql -h localhost -U ledger -d postgres -c 'CREATE DATABASE ledger_test_rs_n1'
+          psql -h localhost -U ledger -d postgres -c 'CREATE DATABASE ledger_test_rs_n2'
+      - name: Check Rust targets
+        run: cargo check --all-targets
+      - name: Run all Rust tests
+        run: cargo test -- --test-threads=1
+      - name: Validate Compose files
+        run: |
+          docker compose -f docker-compose.p8.yml config --quiet
+          NODE_IMAGE=example/node:ci WEB_IMAGE=example/web:ci \
+            POSTGRES_PASSWORD_RS1=ci-one POSTGRES_PASSWORD_RS2=ci-two POSTGRES_PASSWORD_RS3=ci-three \
+            DATABASE_URL_RS1=postgresql://ledger:ci-one@pg1:5432/ledger \
+            DATABASE_URL_RS2=postgresql://ledger:ci-two@pg2:5432/ledger \
+            DATABASE_URL_RS3=postgresql://ledger:ci-three@pg3:5432/ledger \
+            WEB_ORIGIN=https://ledger-staging.example.invalid \
+            OPERATOR_TOKEN=ci-only \
+            docker compose -f compose.staging.yaml config --quiet
+      - name: Build node and static web images
+        run: |
+          docker build --tag ledger-in-rust-node:ci .
+          docker build --file Dockerfile.web --tag ledger-in-rust-web:ci .
+
+  publish-and-deploy-devsec:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/develop')
+    needs: test-and-build
+    runs-on: ubuntu-latest
+    environment: devsec
+    permissions:
+      contents: read
+      packages: write
+    env:
+      DATABASE_URL_RS1: ${{ secrets.DATABASE_URL_RS1 }}
+      DATABASE_URL_RS2: ${{ secrets.DATABASE_URL_RS2 }}
+      DATABASE_URL_RS3: ${{ secrets.DATABASE_URL_RS3 }}
+      POSTGRES_PASSWORD_RS1: ${{ secrets.POSTGRES_PASSWORD_RS1 }}
+      POSTGRES_PASSWORD_RS2: ${{ secrets.POSTGRES_PASSWORD_RS2 }}
+      POSTGRES_PASSWORD_RS3: ${{ secrets.POSTGRES_PASSWORD_RS3 }}
+      OPERATOR_TOKEN: ${{ secrets.OPERATOR_TOKEN }}
+      TS_OAUTH_CLIENT_ID: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+      TS_OAUTH_SECRET: ${{ secrets.TS_OAUTH_SECRET }}
+      DEVSEC_TAILSCALE_HOST: ${{ vars.DEVSEC_TAILSCALE_HOST }}
+      DEVSEC_SSH_USER: ledger_rust
+      WEB_ORIGIN: ${{ vars.LEDGER_WEB_ORIGIN }}
+      DEPLOY_DIR: /home/ledger_rust/ledger_in_rust_staging
+      WEB_HTTP_PORT: "18091"
+      DEVSEC_SSH_KEY: ${{ secrets.DEVSEC_SSH_KEY }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Connect to devsec tailnet
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+          version: 1.102.3
+      - name: Require deployment secrets
+        run: |
+          test -n "$DATABASE_URL_RS1"
+          test -n "$DATABASE_URL_RS2"
+          test -n "$DATABASE_URL_RS3"
+          test -n "$POSTGRES_PASSWORD_RS1"
+          test -n "$POSTGRES_PASSWORD_RS2"
+          test -n "$POSTGRES_PASSWORD_RS3"
+          test -n "$OPERATOR_TOKEN"
+          test -n "$WEB_ORIGIN"
+          test -n "$DEVSEC_SSH_KEY"
+          test -n "$TS_OAUTH_CLIENT_ID"
+          test -n "$TS_OAUTH_SECRET"
+          test -n "$DEVSEC_TAILSCALE_HOST"
+      - name: Build and publish immutable images to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          owner="$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          node_image="ghcr.io/$owner/ledger-in-rust-node:$GITHUB_SHA"
+          web_image="ghcr.io/$owner/ledger-in-rust-web:$GITHUB_SHA"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker build --tag "$node_image" .
+          docker build --file Dockerfile.web --tag "$web_image" .
+          docker push "$node_image"
+          docker push "$web_image"
+          echo "NODE_IMAGE=$node_image" >> "$GITHUB_ENV"
+          echo "WEB_IMAGE=$web_image" >> "$GITHUB_ENV"
+      - name: Configure SSH
+        env:
+          DEVSEC_SSH_KEY: ${{ secrets.DEVSEC_SSH_KEY }}
+        run: |
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$DEVSEC_SSH_KEY" > "$HOME/.ssh/devsec"
+          chmod 600 "$HOME/.ssh/devsec"
+          cat > "$HOME/.ssh/config" <<EOF
+          Host devsec
+            HostName $DEVSEC_TAILSCALE_HOST
+            User $DEVSEC_SSH_USER
+            IdentityFile $HOME/.ssh/devsec
+            IdentitiesOnly yes
+            StrictHostKeyChecking accept-new
+          EOF
+          chmod 600 "$HOME/.ssh/config"
+      - name: Transfer deployment files and secrets
+        run: |
+          ssh devsec \
+            "mkdir -p '$DEPLOY_DIR' && chmod 700 '$DEPLOY_DIR'"
+          scp compose.staging.yaml \
+            "devsec:$DEPLOY_DIR/compose.staging.yaml"
+          umask 077
+          cat > "$RUNNER_TEMP/ledger.env" <<EOF
+          NODE_IMAGE=$NODE_IMAGE
+          WEB_IMAGE=$WEB_IMAGE
+          DATABASE_URL_RS1=$DATABASE_URL_RS1
+          DATABASE_URL_RS2=$DATABASE_URL_RS2
+          DATABASE_URL_RS3=$DATABASE_URL_RS3
+          POSTGRES_PASSWORD_RS1=$POSTGRES_PASSWORD_RS1
+          POSTGRES_PASSWORD_RS2=$POSTGRES_PASSWORD_RS2
+          POSTGRES_PASSWORD_RS3=$POSTGRES_PASSWORD_RS3
+          OPERATOR_TOKEN=$OPERATOR_TOKEN
+          WEB_ORIGIN=$WEB_ORIGIN
+          WEB_HTTP_PORT=$WEB_HTTP_PORT
+          EOF
+          scp "$RUNNER_TEMP/ledger.env" \
+            "devsec:$DEPLOY_DIR/.env"
+          rm -f "$RUNNER_TEMP/ledger.env"
+      - name: Login to GHCR on devsec and deploy
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          remote_uid="$(ssh devsec id -u)"
+          remote_docker_host="unix:///run/user/${remote_uid}/docker.sock"
+          printf '%s' "$GHCR_TOKEN" | ssh devsec \
+            "DOCKER_HOST='$remote_docker_host' docker login ghcr.io -u '$GITHUB_ACTOR' --password-stdin"
+          ssh devsec \
+            "set -eu; export DOCKER_HOST='$remote_docker_host'; trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT; cd '$DEPLOY_DIR'; chmod 600 .env; docker compose --env-file .env -f compose.staging.yaml pull; docker compose --env-file .env -f compose.staging.yaml up -d --remove-orphans"
+      - name: Verify devsec deployment
+        run: |
+          remote_uid="$(ssh devsec id -u)"
+          remote_docker_host="unix:///run/user/${remote_uid}/docker.sock"
+          ssh devsec \
+            "export DOCKER_HOST='$remote_docker_host'; for i in \$(seq 1 30); do curl -fsS http://127.0.0.1:$WEB_HTTP_PORT/api/ready >/dev/null && break; sleep 2; done; curl -fsS http://127.0.0.1:$WEB_HTTP_PORT/ | grep -q '<title>Ledger</title>'; curl -fsS http://127.0.0.1:$WEB_HTTP_PORT/api/ready; curl -fsS http://127.0.0.1:$WEB_HTTP_PORT/api/invariant; curl -fsS http://127.0.0.1:$WEB_HTTP_PORT/api/chain >/dev/null"
+
+  deploy-cloudflare-pages:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/develop')
+    needs: [test-and-build, publish-and-deploy-devsec]
+    runs-on: ubuntu-latest
+    environment: devsec
+    permissions:
+      contents: read
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      CLOUDFLARE_PAGES_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT }}
+      LEDGER_API_BASE_URL: ${{ vars.LEDGER_API_BASE_URL }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Validate Cloudflare settings and build static files
+        run: |
+          test -n "$CLOUDFLARE_API_TOKEN"
+          test -n "$CLOUDFLARE_ACCOUNT_ID"
+          test -n "$CLOUDFLARE_PAGES_PROJECT"
+          [[ "$LEDGER_API_BASE_URL" =~ ^https://[A-Za-z0-9.-]+$ ]]
+          mkdir -p dist
+          cp web/index.html web/app.js dist/
+          printf 'window.LEDGER_API_BASE_URL = "%s";\n' "$LEDGER_API_BASE_URL" > dist/config.js
+      - name: Deploy static site to Cloudflare Pages
+        run: npx --yes wrangler@4 pages deploy dist --project-name "$CLOUDFLARE_PAGES_PROJECT" --branch main --commit-hash "$GITHUB_SHA"

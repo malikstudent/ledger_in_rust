@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ledger — Lab transaksi</title>
+</head>
+<body>
+  <header>
+    <h1>Ledger — Lab transaksi</h1>
+    <p>Node: <strong id="node">memuat…</strong> — status: <strong id="status">memuat…</strong></p>
+    <button id="refresh" type="button">Muat ulang status</button>
+    <p id="error" role="status" aria-live="polite"></p>
+  </header>
+
+  <main>
+    <section aria-labelledby="summary-title">
+      <h2 id="summary-title">Status jaringan</h2>
+      <dl>
+        <dt>Panjang chain</dt><dd id="length">—</dd>
+        <dt>Digest</dt><dd id="digest">—</dd>
+        <dt>Mempool</dt><dd id="mempool">—</dd>
+        <dt>Peer tersambung</dt><dd id="peers">—</dd>
+        <dt>Invarian saldo</dt><dd id="invariant">—</dd>
+      </dl>
+    </section>
+
+    <section aria-labelledby="wallet-title">
+      <h2 id="wallet-title">1. Buat wallet di browser</h2>
+      <p>Wallet memakai Ed25519. Kunci privat dibuat di perangkat ini dan tidak dikirim ke node. Simpan file backup; halaman ini tidak menyimpan kunci saat ditutup.</p>
+      <button id="create-wallet" type="button">Buat wallet baru</button>
+      <label for="wallet-file">atau pulihkan backup wallet JSON</label>
+      <input id="wallet-file" type="file" accept="application/json,.json">
+      <dl>
+        <dt>Alamat wallet</dt><dd><code id="wallet-address">belum ada</code></dd>
+        <dt>Kunci publik</dt><dd><code id="wallet-public">—</code></dd>
+        <dt>Seed privat (hex)</dt><dd><code id="wallet-private">—</code></dd>
+      </dl>
+      <button id="download-wallet" type="button" disabled>Unduh backup privat</button>
+    </section>
+
+    <section aria-labelledby="genesis-title">
+      <h2 id="genesis-title">2. Daftarkan akun dan saldo awal</h2>
+      <p>Operasi genesis/mint membutuhkan token operator. Nilai saldo awal menambah total minted; ini bukan transaksi transfer dan tidak memakai tanda tangan wallet.</p>
+      <p>Gunakan token staging saja. Siapa pun yang memegang token ini dapat membuat saldo demo atau meminta validator memproses transaksi.</p>
+      <label for="operator-token">Token operator (hanya di memori tab ini)</label>
+      <input id="operator-token" type="password" autocomplete="off">
+      <label for="initial-balance">Saldo awal wallet baru</label>
+      <input id="initial-balance" type="number" min="1" step="1" value="100">
+      <p>Template user penerima: <code id="template-address"></code> (akun penerima uji, tidak memiliki private key).</p>
+      <button id="initialize-accounts" type="button">Daftarkan wallet dan template user</button>
+    </section>
+
+    <section aria-labelledby="transfer-title">
+      <h2 id="transfer-title">3. Tanda tangani dan kirim transfer</h2>
+      <p>Browser membuat nonce, tx_id, dan tanda tangan lokal. Node memeriksa alamat, tx_id, tanda tangan, saldo, dan nonce sebelum transaksi masuk mempool.</p>
+      <label for="transfer-amount">Jumlah transfer ke template user</label>
+      <input id="transfer-amount" type="number" min="1" step="1" value="10">
+      <button id="sign-submit" type="button" disabled>Tanda tangani dan submit</button>
+      <pre id="signed-transaction">Transaksi yang ditandatangani akan muncul di sini.</pre>
+    </section>
+
+    <section aria-labelledby="process-title">
+      <h2 id="process-title">4. Proses transaksi di validator</h2>
+      <p>Validator mengeksekusi transaksi yang siap. Setelah jumlah transaksi mencapai ukuran blok, validator sesuai giliran membentuk blok dan menyebarkannya ke peer.</p>
+      <button id="process-transactions" type="button">Jalankan proses validator</button>
+      <p id="process-note" role="status" aria-live="polite"></p>
+    </section>
+
+    <section aria-labelledby="accounts-title">
+      <h2 id="accounts-title">5. Saldo akun setelah proses</h2>
+      <button id="refresh-accounts" type="button">Baca saldo lagi</button>
+      <dl>
+        <dt>Wallet</dt><dd id="sender-account">—</dd>
+        <dt>Template user</dt><dd id="template-account">—</dd>
+      </dl>
+    </section>
+
+    <section aria-labelledby="activity-title">
+      <h2 id="activity-title">Jejak proses</h2>
+      <p>Log ini menunjukkan tahapan dan hasil yang diterima aplikasi. Token operator tidak ditampilkan.</p>
+      <ol id="activity"></ol>
+      <button id="clear-activity" type="button">Hapus log dari tampilan</button>
+    </section>
+
+    <section aria-labelledby="blocks-title">
+      <h2 id="blocks-title">Blok</h2>
+      <ol id="blocks"></ol>
+    </section>
+  </main>
+
+  <script src="/config.js" defer></script>
+  <script src="/app.js" defer></script>
+</body>
+</html>

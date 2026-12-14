@@ -13,53 +13,73 @@ x-pg: &pg
 
 x-node: &node
   build: .
+  restart: on-failure
   environment: &node-env
     BLOCK_SIZE: "2"
     P2P_PORT: "6000"
     HTTP_PORT: "8000"
+    OPERATOR_TOKEN: "${OPERATOR_TOKEN:-local-demo-token}"
     VALIDATORS: "rs1,rs2,rs3"
   networks: [p8net]
 
 services:
   pg1:
     <<: *pg
+    volumes: [pg1-data:/var/lib/postgresql/data]
   pg2:
     <<: *pg
+    volumes: [pg2-data:/var/lib/postgresql/data]
   pg3:
     <<: *pg
+    volumes: [pg3-data:/var/lib/postgresql/data]
 
   rs1:
     <<: *node
     environment:
       <<: *node-env
       NODE_ID: rs1
-      DATABASE_URL: postgresql://ledger:ledger@pg1:5432/ledger
+      DATABASE_URL: "${DATABASE_URL_RS1:-postgresql://ledger:ledger@pg1:5432/ledger}"
       PEERS: rs2:6000,rs3:6000
     depends_on:
       pg1: {condition: service_healthy}
-    ports: ["127.0.0.1:8301:8000"]
+    ports: ["127.0.0.1:${RS1_HTTP_PORT:-8301}:8000"]
 
   rs2:
     <<: *node
     environment:
       <<: *node-env
       NODE_ID: rs2
-      DATABASE_URL: postgresql://ledger:ledger@pg2:5432/ledger
+      DATABASE_URL: "${DATABASE_URL_RS2:-postgresql://ledger:ledger@pg2:5432/ledger}"
       PEERS: rs1:6000,rs3:6000
     depends_on:
       pg2: {condition: service_healthy}
-    ports: ["127.0.0.1:8302:8000"]
+    ports: ["127.0.0.1:${RS2_HTTP_PORT:-8302}:8000"]
 
   rs3:
     <<: *node
     environment:
       <<: *node-env
       NODE_ID: rs3
-      DATABASE_URL: postgresql://ledger:ledger@pg3:5432/ledger
+      DATABASE_URL: "${DATABASE_URL_RS3:-postgresql://ledger:ledger@pg3:5432/ledger}"
       PEERS: rs1:6000,rs2:6000
     depends_on:
       pg3: {condition: service_healthy}
-    ports: ["127.0.0.1:8303:8000"]
+    ports: ["127.0.0.1:${RS3_HTTP_PORT:-8303}:8000"]
+
+  web:
+    image: ledger-in-rust-web:local
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+    restart: on-failure
+    depends_on: [rs1]
+    ports: ["127.0.0.1:${WEB_HTTP_PORT:-8080}:8080"]
+    networks: [p8net]
 
 networks:
   p8net:
+
+volumes:
+  pg1-data:
+  pg2-data:
+  pg3-data:

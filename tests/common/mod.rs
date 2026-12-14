@@ -12,13 +12,14 @@ pub fn lock_db() -> MutexGuard<'static, ()> {
 }
 
 async fn kosongkan(pool: &PgPool) {
-    sqlx::migrate!("./migrations").run(pool).await.expect("migrasi gagal");
-    sqlx::query(
-        "TRUNCATE accounts, executed_txs, blocks, mempool, pending",
-    )
-    .execute(pool)
-    .await
-    .expect("truncate gagal");
+    sqlx::migrate!("./migrations")
+        .run(pool)
+        .await
+        .expect("migrasi gagal");
+    sqlx::query("TRUNCATE accounts, executed_txs, blocks, mempool, pending")
+        .execute(pool)
+        .await
+        .expect("truncate gagal");
     sqlx::query("UPDATE minted SET total = 0 WHERE id = 1")
         .execute(pool)
         .await
@@ -43,7 +44,9 @@ pub async fn pool_bersih(max_conn: u32) -> (MutexGuard<'static, ()>, PgPool, Str
 
 pub async fn pool_db(nama: &str, max_conn: u32) -> PgPool {
     let base = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL harus diset");
-    let (prefix, _) = base.rsplit_once('/').expect("format TEST_DATABASE_URL tidak valid");
+    let (prefix, _) = base
+        .rsplit_once('/')
+        .expect("format TEST_DATABASE_URL tidak valid");
     let url = format!("{prefix}/{nama}");
     let pool = PgPoolOptions::new()
         .max_connections(max_conn)

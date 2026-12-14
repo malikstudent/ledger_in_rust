@@ -1,0 +1,8 @@
+.git
+.github
+.env
+.env.*
+target
+backups
+scratch-r*.json
+tests

@@ -1,0 +1,116 @@
+services:
+  pg1:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ledger
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD_RS1:?POSTGRES_PASSWORD_RS1 secret is required}"
+      POSTGRES_DB: ledger
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ledger -d ledger"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    volumes: [pg1-data:/var/lib/postgresql/data]
+    networks: [ledger]
+  pg2:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ledger
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD_RS2:?POSTGRES_PASSWORD_RS2 secret is required}"
+      POSTGRES_DB: ledger
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ledger -d ledger"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    volumes: [pg2-data:/var/lib/postgresql/data]
+    networks: [ledger]
+  pg3:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ledger
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD_RS3:?POSTGRES_PASSWORD_RS3 secret is required}"
+      POSTGRES_DB: ledger
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ledger -d ledger"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    volumes: [pg3-data:/var/lib/postgresql/data]
+    networks: [ledger]
+
+  rs1:
+    image: "${NODE_IMAGE:?NODE_IMAGE must be set}"
+    restart: unless-stopped
+    environment:
+      NODE_ID: rs1
+      DATABASE_URL: "${DATABASE_URL_RS1:?DATABASE_URL_RS1 secret is required}"
+      OPERATOR_TOKEN: "${OPERATOR_TOKEN:?OPERATOR_TOKEN secret is required}"
+      HTTP_ADDR: 0.0.0.0:8000
+      P2P_ADDR: 0.0.0.0:6000
+      BLOCK_SIZE: "${BLOCK_SIZE:-2}"
+      VALIDATORS: "${VALIDATORS:-rs1,rs2,rs3}"
+      PEERS: rs2:6000,rs3:6000
+      RATE_LIMIT_PER_MINUTE: "${RATE_LIMIT_PER_MINUTE:-120}"
+      DB_MAX_CONNECTIONS: "${DB_MAX_CONNECTIONS:-10}"
+      WEB_ORIGIN: "${WEB_ORIGIN:?WEB_ORIGIN GitHub variable is required}"
+    depends_on:
+      pg1: {condition: service_healthy}
+    networks: [ledger]
+
+  rs2:
+    image: "${NODE_IMAGE:?NODE_IMAGE must be set}"
+    restart: unless-stopped
+    environment:
+      NODE_ID: rs2
+      DATABASE_URL: "${DATABASE_URL_RS2:?DATABASE_URL_RS2 secret is required}"
+      OPERATOR_TOKEN: "${OPERATOR_TOKEN:?OPERATOR_TOKEN secret is required}"
+      HTTP_ADDR: 0.0.0.0:8000
+      P2P_ADDR: 0.0.0.0:6000
+      BLOCK_SIZE: "${BLOCK_SIZE:-2}"
+      VALIDATORS: "${VALIDATORS:-rs1,rs2,rs3}"
+      PEERS: rs1:6000,rs3:6000
+      RATE_LIMIT_PER_MINUTE: "${RATE_LIMIT_PER_MINUTE:-120}"
+      DB_MAX_CONNECTIONS: "${DB_MAX_CONNECTIONS:-10}"
+      WEB_ORIGIN: "${WEB_ORIGIN:?WEB_ORIGIN GitHub variable is required}"
+    depends_on:
+      pg2: {condition: service_healthy}
+    networks: [ledger]
+
+  rs3:
+    image: "${NODE_IMAGE:?NODE_IMAGE must be set}"
+    restart: unless-stopped
+    environment:
+      NODE_ID: rs3
+      DATABASE_URL: "${DATABASE_URL_RS3:?DATABASE_URL_RS3 secret is required}"
+      OPERATOR_TOKEN: "${OPERATOR_TOKEN:?OPERATOR_TOKEN secret is required}"
+      HTTP_ADDR: 0.0.0.0:8000
+      P2P_ADDR: 0.0.0.0:6000
+      BLOCK_SIZE: "${BLOCK_SIZE:-2}"
+      VALIDATORS: "${VALIDATORS:-rs1,rs2,rs3}"
+      PEERS: rs1:6000,rs2:6000
+      RATE_LIMIT_PER_MINUTE: "${RATE_LIMIT_PER_MINUTE:-120}"
+      DB_MAX_CONNECTIONS: "${DB_MAX_CONNECTIONS:-10}"
+      WEB_ORIGIN: "${WEB_ORIGIN:?WEB_ORIGIN GitHub variable is required}"
+    depends_on:
+      pg3: {condition: service_healthy}
+    networks: [ledger]
+
+  web:
+    image: "${WEB_IMAGE:?WEB_IMAGE must be set}"
+    restart: unless-stopped
+    depends_on: [rs1]
+    ports:
+      - "127.0.0.1:${WEB_HTTP_PORT:-18091}:8080"
+    networks: [ledger]
+
+networks:
+  ledger:
+
+volumes:
+  pg1-data:
+  pg2-data:
+  pg3-data:

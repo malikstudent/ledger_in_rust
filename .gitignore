@@ -1,3 +1,4 @@
 target/
 tests/fixtures/patokan.json
 scratch-r*.json
+backups/

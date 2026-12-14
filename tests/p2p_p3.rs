@@ -38,7 +38,12 @@ async fn node(id: &str, pool: &PgPool) -> (Arc<Node>, TcpListener, String) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     (
-        Arc::new(Node::with_config(id, Ledger::new(pool.clone()), 5, Authority::new(vec!["node1".into(), "node2".into(), "node3".into()]))),
+        Arc::new(Node::with_config(
+            id,
+            Ledger::new(pool.clone()),
+            5,
+            Authority::new(vec!["node1".into(), "node2".into(), "node3".into()]),
+        )),
         listener,
         addr,
     )
@@ -60,8 +65,12 @@ async fn gossip_menyebarkan_tx_ke_peer() {
     let (_g, pool) = siapkan().await;
     let (a, la, addr_a) = node("node1", &pool).await;
     let (b, lb, addr_b) = node("node2", &pool).await;
-    a.clone().run(la, vec![addr_b]).await;
-    b.clone().run(lb, vec![addr_a]).await;
+    a.clone()
+        .run_without_auto_processing_for_test(la, vec![addr_b])
+        .await;
+    b.clone()
+        .run_without_auto_processing_for_test(lb, vec![addr_a])
+        .await;
 
     wait_until(|| a.peer_ids().len() == 1 && b.peer_ids().len() == 1).await;
 
@@ -78,9 +87,15 @@ async fn topologi_a_b_c_tanpa_loop() {
     let (n3, l3, a3) = node("node3", &pool).await;
 
     // Rantai: node1 - node2 - node3. node1 dan node3 tidak terhubung langsung.
-    n1.clone().run(l1, vec![a2.clone()]).await;
-    n2.clone().run(l2, vec![a1.clone(), a3.clone()]).await;
-    n3.clone().run(l3, vec![a2.clone()]).await;
+    n1.clone()
+        .run_without_auto_processing_for_test(l1, vec![a2.clone()])
+        .await;
+    n2.clone()
+        .run_without_auto_processing_for_test(l2, vec![a1.clone(), a3.clone()])
+        .await;
+    n3.clone()
+        .run_without_auto_processing_for_test(l3, vec![a2.clone()])
+        .await;
 
     wait_until(|| n1.peer_ids().len() == 1 && n2.peer_ids().len() == 2 && n3.peer_ids().len() == 1)
         .await;
@@ -100,10 +115,14 @@ async fn node_yang_bergabung_menerima_mempool_lewat_sync() {
     let (_g, pool) = siapkan().await;
     let (n1, l1, a1) = node("node1", &pool).await;
     n1.submit(tx(1)).await.unwrap(); // transaksi masuk sebelum ada peer
-    n1.clone().run(l1, vec![]).await;
+    n1.clone()
+        .run_without_auto_processing_for_test(l1, vec![])
+        .await;
 
     let (n2, l2, _a2) = node("node2", &pool).await;
-    n2.clone().run(l2, vec![a1]).await;
+    n2.clone()
+        .run_without_auto_processing_for_test(l2, vec![a1])
+        .await;
 
     wait_until(|| n2.mempool_len() == 1).await;
     assert_eq!(n2.mempool_ids(), n1.mempool_ids());

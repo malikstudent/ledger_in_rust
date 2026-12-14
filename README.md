@@ -12,6 +12,8 @@ Node ledger sederhana yang ditulis dengan Rust. Axum menyediakan HTTP API, Postg
 - Docker Compose lokal untuk tiga node dan tiga database.
 - UI statis HTML/JavaScript untuk status node, chain, peer, mempool, dan invarian.
 
+Wallet UI bersifat non-custodial: private `CryptoKey` disimpan otomatis di IndexedDB browser sebagai kunci non-exportable. API hanya menerima alamat, kunci publik, dan tanda tangan; tidak ada endpoint atau kolom database untuk private key. Refresh pada browser/perangkat yang sama mempertahankan akses wallet. Menghapus data situs atau kehilangan perangkat akan menghilangkan akses wallet baru ini; pemulihan lintas perangkat belum tersedia.
+
 Ini masih fondasi/demo ledger. Endpoint operator sudah memakai bearer token, ukuran body dan laju request dibatasi, dan ada skrip backup database. TLS, tata kelola validator, pemantauan, dan prosedur pemulihan yang sudah diuji tetap diperlukan sebelum layanan publik.
 
 ## Cara kerja Axum di project ini
@@ -77,10 +79,16 @@ Untuk memilih identitas project dan port lain, isi `LEDGER_COMPOSE_PROJECT`, `RS
 | GET | `/invariant` | Membandingkan saldo total dengan total minted |
 | POST | `/accounts` | Membuat akun dengan saldo awal |
 | GET | `/accounts/:id` | Membaca saldo dan nonce akun |
+| POST | `/accounts/:id/fund` | Menambah saldo demo akun yang sudah ada |
+| GET, POST | `/profiles` | Membaca daftar profil; mendaftarkan atau mengganti nama dengan bukti tanda tangan wallet |
+| GET | `/profiles/:address` | Membaca profil dan saldo akun |
+| GET | `/transactions` | Riwayat transaksi terkonfirmasi dan yang masih menunggu |
 | POST | `/tx/submit` | Memvalidasi dan memasukkan transaksi bertanda tangan |
-| POST | `/tx/process` | Memproses transaksi yang bisa dieksekusi |
+| POST | `/tx/process` | Memicu pemrosesan manual untuk operasi dan pengujian |
 
-`POST /accounts` adalah fungsi genesis/mint. `POST /accounts` dan `POST /tx/process` memerlukan header `Authorization: Bearer $OPERATOR_TOKEN`; tanpa token valid keduanya mengembalikan `401`.
+`POST /profiles` membuat akun baru bersaldo nol dan menyimpan nama setelah memverifikasi tanda tangan wallet. Profil disimpan per node. Migrasi menyediakan akun penerima demo `Template user` dengan saldo nol. Validator memproses transaksi otomatis ketika transaksi masuk dan saat node pulih dengan transaksi tersimpan.
+
+`POST /accounts`, `POST /accounts/:id/fund`, dan `POST /tx/process` memerlukan header `Authorization: Bearer $OPERATOR_TOKEN`; tanpa token valid endpoint tersebut mengembalikan `401`. UI normal hanya menggunakan token untuk menambah saldo demo; tombol proses validator manual sudah dihapus.
 
 ## Konfigurasi node
 
@@ -128,7 +136,7 @@ Secret `CF_ACCESS_CLIENT_ID` dan `CF_ACCESS_CLIENT_SECRET` tidak dipakai oleh ra
 5. Buat atau pilih Worker static assets di Cloudflare. Nama pada screenshot adalah `spring-frog-618d`; simpan nama Worker persis itu di variable `CLOUDFLARE_PAGES_PROJECT` (nama variable lama yang workflow masih gunakan). Buat API token dengan izin Workers Scripts Edit dan simpan beserta Account ID. Workflow mengirim HTML/JavaScript dengan `wrangler deploy --assets` ke Worker tersebut.
 6. Pada Cloudflare Tunnel yang sudah aktif, buat Published application route hostname API menuju `http://localhost:18091` di devsec. Simpan origin website Worker (`https://spring-frog-618d.almalikakbaradly.workers.dev`) di `LEDGER_WEB_ORIGIN` dan HTTPS origin API tunnel di `LEDGER_API_BASE_URL`.
 
-UI meminta `OPERATOR_TOKEN` hanya saat membuat genesis atau meminta validator memproses transaksi. Jangan bagikan token itu kepada penguji publik. Secret runtime hanya disimpan di GitHub; workflow mengirimkannya lewat SSH lalu menulis file `.env` terbatas di home user deploy untuk Compose.
+UI meminta `OPERATOR_TOKEN` hanya saat menambah saldo demo. Jangan bagikan token itu kepada penguji publik. Secret runtime hanya disimpan di GitHub; workflow mengirimkannya lewat SSH lalu menulis file `.env` terbatas di home user deploy untuk Compose.
 
 Workflow di `.github/workflows/ci-cd.yml` menjalankan tes pada pull request. Push ke `develop` membangun image backend, mengirim dan menjalankannya di devsec melalui SSH di Tailscale, lalu mengunggah file statis ke Cloudflare Worker melalui Wrangler. `workflow_dispatch` melakukan urutan deploy yang sama.
 

@@ -3,92 +3,76 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Ledger — Lab transaksi</title>
+  <title>Ledger Rust</title>
 </head>
 <body>
   <header>
-    <h1>Ledger — Lab transaksi</h1>
-    <p>Node: <strong id="node">memuat…</strong> — status: <strong id="status">memuat…</strong></p>
-    <button id="refresh" type="button">Muat ulang status</button>
+    <h1>Ledger Rust</h1>
+    <p>Jaringan: <strong id="status">memuat…</strong></p>
     <p id="error" role="status" aria-live="polite"></p>
   </header>
-
   <main>
-    <section aria-labelledby="summary-title">
-      <h2 id="summary-title">Status jaringan</h2>
-      <dl>
-        <dt>Panjang chain</dt><dd id="length">—</dd>
-        <dt>Digest</dt><dd id="digest">—</dd>
-        <dt>Mempool</dt><dd id="mempool">—</dd>
-        <dt>Peer tersambung</dt><dd id="peers">—</dd>
-        <dt>Invarian saldo</dt><dd id="invariant">—</dd>
-      </dl>
-    </section>
-
-    <section aria-labelledby="wallet-title">
-      <h2 id="wallet-title">1. Buat wallet di browser</h2>
-      <p>Wallet memakai Ed25519. Kunci privat dibuat di perangkat ini dan tidak dikirim ke node. Simpan file backup; halaman ini tidak menyimpan kunci saat ditutup.</p>
+    <section>
+      <h2>Buat atau pulihkan wallet</h2>
+      <p>Wallet disimpan otomatis di browser ini. Setelah refresh, wallet dimuat kembali tanpa impor file. Kunci privat non-exportable tidak dikirim ke server.</p>
+      <label>Nama pengguna <input id="display-name" maxlength="80" autocomplete="name"></label>
       <button id="create-wallet" type="button">Buat wallet baru</button>
-      <label for="wallet-file">atau pulihkan backup wallet JSON</label>
-      <input id="wallet-file" type="file" accept="application/json,.json">
+      <button id="save-profile" type="button" disabled>Daftarkan / perbarui profil</button>
+      <label>atau pulihkan file backup wallet lama <input id="wallet-file" type="file" accept="application/json,.json"></label>
       <dl>
+        <dt>Nama</dt><dd id="profile-name">belum terdaftar</dd>
         <dt>Alamat wallet</dt><dd><code id="wallet-address">belum ada</code></dd>
         <dt>Kunci publik</dt><dd><code id="wallet-public">—</code></dd>
-        <dt>Seed privat (hex)</dt><dd><code id="wallet-private">—</code></dd>
       </dl>
-      <button id="download-wallet" type="button" disabled>Unduh backup privat</button>
+      <p>Alamat, nama, saldo, dan riwayat disimpan di server; kunci penandatangan disimpan di IndexedDB browser sebagai CryptoKey non-exportable. Jika data browser dihapus atau perangkat hilang, wallet baru ini tidak dapat dipulihkan. File backup lama tetap bisa diimpor.</p>
     </section>
 
-    <section aria-labelledby="genesis-title">
-      <h2 id="genesis-title">2. Daftarkan akun dan saldo awal</h2>
-      <p>Operasi genesis/mint membutuhkan token operator. Nilai saldo awal menambah total minted; ini bukan transaksi transfer dan tidak memakai tanda tangan wallet.</p>
-      <p>Gunakan token staging saja. Siapa pun yang memegang token ini dapat membuat saldo demo atau meminta validator memproses transaksi.</p>
-      <label for="operator-token">Token operator (hanya di memori tab ini)</label>
-      <input id="operator-token" type="password" autocomplete="off">
-      <label for="initial-balance">Saldo awal wallet baru</label>
-      <input id="initial-balance" type="number" min="1" step="1" value="100">
-      <p>Template user penerima: <code id="template-address"></code> (akun penerima uji, tidak memiliki private key).</p>
-      <button id="initialize-accounts" type="button">Daftarkan wallet dan template user</button>
+    <section>
+      <h2>Dashboard</h2>
+      <p>Saldo: <strong id="wallet-balance">—</strong></p>
+      <label>Token operator untuk menambah saldo demo (opsional, hanya di tab ini)
+        <input id="operator-token" type="password" autocomplete="off">
+      </label>
+      <label>Jumlah saldo demo <input id="fund-amount" type="number" min="1" step="1" value="100"></label>
+      <button id="fund-wallet" type="button" disabled>Tambahkan saldo demo</button>
     </section>
 
-    <section aria-labelledby="transfer-title">
-      <h2 id="transfer-title">3. Tanda tangani dan kirim transfer</h2>
-      <p>Browser membuat nonce, tx_id, dan tanda tangan lokal. Node memeriksa alamat, tx_id, tanda tangan, saldo, dan nonce sebelum transaksi masuk mempool.</p>
-      <label for="transfer-amount">Jumlah transfer ke template user</label>
-      <input id="transfer-amount" type="number" min="1" step="1" value="10">
-      <button id="sign-submit" type="button" disabled>Tanda tangani dan submit</button>
-      <pre id="signed-transaction">Transaksi yang ditandatangani akan muncul di sini.</pre>
+    <section>
+      <h2>Kirim transfer</h2>
+      <label>Penerima <select id="recipient" disabled><option value="">Daftarkan atau muat profil lebih dulu</option></select></label>
+      <label>Jumlah <input id="transfer-amount" type="number" min="1" step="1" value="10"></label>
+      <button id="send-transfer" type="button" disabled>Tanda tangani dan kirim</button>
+      <p id="transfer-status" role="status" aria-live="polite">Validator standby. Transaksi yang masuk akan diproses otomatis.</p>
+      <details>
+        <summary>Lihat data transaksi yang ditandatangani</summary>
+        <pre id="signed-transaction">Belum ada transaksi.</pre>
+      </details>
     </section>
 
-    <section aria-labelledby="process-title">
-      <h2 id="process-title">4. Proses transaksi di validator</h2>
-      <p>Validator mengeksekusi transaksi yang siap. Setelah jumlah transaksi mencapai ukuran blok, validator sesuai giliran membentuk blok dan menyebarkannya ke peer.</p>
-      <button id="process-transactions" type="button">Jalankan proses validator</button>
-      <p id="process-note" role="status" aria-live="polite"></p>
+    <section>
+      <h2>Profil penerima yang tersedia</h2>
+      <p>Template user adalah akun penerima demo dengan saldo awal 0; saldo dan transaksi masuknya terlihat di sini. Akun demo ini hanya menerima, sedangkan pengguna baru bisa membuat profil wallet sendiri untuk mengirim dan menerima.</p>
+      <ul id="profiles"></ul>
     </section>
 
-    <section aria-labelledby="accounts-title">
-      <h2 id="accounts-title">5. Saldo akun setelah proses</h2>
-      <button id="refresh-accounts" type="button">Baca saldo lagi</button>
+    <section>
+      <h2>Riwayat transaksi</h2>
+      <p>Nama pengirim dan penerima diambil dari profil; transaksi yang belum masuk blok tetap ditampilkan dengan statusnya.</p>
+      <ol id="transactions"></ol>
+    </section>
+
+    <section>
+      <h2>Status jaringan</h2>
       <dl>
-        <dt>Wallet</dt><dd id="sender-account">—</dd>
-        <dt>Template user</dt><dd id="template-account">—</dd>
+        <dt>Node</dt><dd id="node">—</dd>
+        <dt>Blok</dt><dd id="length">—</dd>
+        <dt>Transaksi menunggu</dt><dd id="mempool">—</dd>
+        <dt>Validator terhubung</dt><dd id="peers">—</dd>
+        <dt>Invarian saldo</dt><dd id="invariant">—</dd>
       </dl>
-    </section>
-
-    <section aria-labelledby="activity-title">
-      <h2 id="activity-title">Jejak proses</h2>
-      <p>Log ini menunjukkan tahapan dan hasil yang diterima aplikasi. Token operator tidak ditampilkan.</p>
-      <ol id="activity"></ol>
-      <button id="clear-activity" type="button">Hapus log dari tampilan</button>
-    </section>
-
-    <section aria-labelledby="blocks-title">
-      <h2 id="blocks-title">Blok</h2>
-      <ol id="blocks"></ol>
+      <button id="refresh" type="button">Perbarui dashboard</button>
     </section>
   </main>
-
   <script src="/config.js" defer></script>
   <script src="/app.js" defer></script>
 </body>

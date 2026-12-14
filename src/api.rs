@@ -14,12 +14,12 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::mempool::AdmissionError;
 use crate::p2p::Node;
-use crate::signatures::SignedTx;
+use crate::signatures::{get_scheme, SignedTx};
 
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 
@@ -34,6 +34,14 @@ struct ApiState {
 pub struct CreateAccount {
     pub account_id: String,
     pub initial_balance: i64,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct SignedProfile {
+    pub address: String,
+    pub display_name: String,
+    pub public_key: String,
+    pub signature: String,
 }
 
 fn alamat_valid(s: &str) -> bool {
@@ -69,10 +77,14 @@ pub fn router_with_config(
         .route("/mempool", get(mempool))
         .route("/peers", get(peers_handler))
         .route("/chain", get(chain))
+        .route("/transactions", get(transactions))
         .route("/state", get(state))
         .route("/invariant", get(invariant))
         .route("/accounts", post(create_account))
+        .route("/accounts/:id/fund", post(fund_account))
         .route("/accounts/:id", get(get_account))
+        .route("/profiles", get(list_profiles).post(save_profile))
+        .route("/profiles/:address", get(get_profile))
         .route("/tx/submit", post(submit))
         .route("/tx/process", post(process))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -238,6 +250,30 @@ async fn chain(State(state): State<Arc<ApiState>>) -> Json<Value> {
     }))
 }
 
+async fn transactions(State(state): State<Arc<ApiState>>) -> Json<Value> {
+    let mut seen = std::collections::HashSet::<String>::new();
+    let mut rows = Vec::<Value>::new();
+    let node = &state.node;
+    for block in node.chain().blocks().iter().rev() {
+        for tx in block.txs.iter().rev() {
+            if seen.insert(tx.tx_id.clone()) {
+                rows.push(json!({"tx_id":tx.tx_id,"sender":tx.sender,"receiver":tx.receiver,"amount":tx.amount,"status":"confirmed","block_index":block.index}));
+            }
+        }
+    }
+    for tx in node.pending_transactions().iter().rev() {
+        if seen.insert(tx.tx_id.clone()) {
+            rows.push(json!({"tx_id":tx.tx_id,"sender":tx.sender,"receiver":tx.receiver,"amount":tx.amount,"status":"pending_block","block_index":null}));
+        }
+    }
+    for tx in node.mempool_transactions() {
+        if seen.insert(tx.tx_id.clone()) {
+            rows.push(json!({"tx_id":tx.tx_id,"sender":tx.sender,"receiver":tx.receiver,"amount":tx.amount,"status":"mempool","block_index":null}));
+        }
+    }
+    Json(json!({"transactions":rows}))
+}
+
 async fn state(State(state): State<Arc<ApiState>>) -> (StatusCode, Json<Value>) {
     let node = &state.node;
     match node.state_digest().await {
@@ -337,6 +373,158 @@ async fn get_account(
     }
 }
 
+fn verify_profile_signature(profile: &SignedProfile) -> Result<(), String> {
+    let name = profile.display_name.trim();
+    if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
+        return Err("nama harus 1–80 karakter dan tanpa karakter kontrol".into());
+    }
+    if !alamat_valid(&profile.address) {
+        return Err("alamat harus 40 karakter hex huruf kecil".into());
+    }
+    let scheme = get_scheme("ed25519").map_err(|e| e.to_string())?;
+    if scheme
+        .address(&profile.public_key)
+        .map_err(|e| e.to_string())?
+        != profile.address
+    {
+        return Err("alamat tidak cocok dengan kunci publik".into());
+    }
+    let canonical = serde_json::to_vec(&json!({
+        "address": profile.address,
+        "display_name": name,
+    }))
+    .map_err(|e| e.to_string())?;
+    let message = [b"MINILEDGER-PROFILE-V1|".as_slice(), canonical.as_slice()].concat();
+    if !scheme
+        .verify(&profile.public_key, &message, &profile.signature)
+        .map_err(|e| e.to_string())?
+    {
+        return Err("bukti tanda tangan profil tidak valid".into());
+    }
+    Ok(())
+}
+
+async fn list_profiles(State(state): State<Arc<ApiState>>) -> (StatusCode, Json<Value>) {
+    let rows: Result<Vec<(String, String, i64)>, sqlx::Error> = sqlx::query_as(
+        "SELECT p.address, p.display_name, a.balance FROM profiles p JOIN accounts a ON a.id = p.address ORDER BY lower(p.display_name), p.address",
+    )
+    .fetch_all(state.node.ledger().pool())
+    .await;
+    match rows {
+        Ok(profiles) => (
+            StatusCode::OK,
+            Json(
+                json!({"profiles": profiles.into_iter().map(|(address, display_name, balance)| json!({"address":address,"display_name":display_name,"balance":balance})).collect::<Vec<_>>()}),
+            ),
+        ),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"detail":error.to_string()})),
+        ),
+    }
+}
+
+async fn get_profile(
+    State(state): State<Arc<ApiState>>,
+    Path(address): Path<String>,
+) -> (StatusCode, Json<Value>) {
+    match sqlx::query_as::<_, (String, String, i64)>(
+        "SELECT p.address, p.display_name, a.balance FROM profiles p JOIN accounts a ON a.id = p.address WHERE p.address = $1",
+    )
+    .bind(&address)
+    .fetch_optional(state.node.ledger().pool())
+    .await
+    {
+        Ok(Some((address, display_name, balance))) => (
+            StatusCode::OK,
+            Json(json!({"address":address,"display_name":display_name,"balance":balance})),
+        ),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"detail":"profil belum terdaftar"})),
+        ),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"detail":error.to_string()})),
+        ),
+    }
+}
+
+async fn save_profile(
+    State(state): State<Arc<ApiState>>,
+    Json(profile): Json<SignedProfile>,
+) -> (StatusCode, Json<Value>) {
+    if let Err(error) = verify_profile_signature(&profile) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"detail":error})));
+    }
+    let pool = state.node.ledger().pool();
+    let mut tx = match pool.begin().await {
+        Ok(tx) => tx,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"detail":error.to_string()})),
+            )
+        }
+    };
+    let name = profile.display_name.trim();
+    let result = async {
+        sqlx::query("INSERT INTO accounts (id, balance, nonce) VALUES ($1, 0, 0) ON CONFLICT (id) DO NOTHING")
+            .bind(&profile.address).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO profiles (address, display_name) VALUES ($1, $2) ON CONFLICT (address) DO UPDATE SET display_name = EXCLUDED.display_name, updated_at = NOW()")
+            .bind(&profile.address).bind(name).execute(&mut *tx).await?;
+        tx.commit().await
+    }.await;
+    match result {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(
+                json!({"address":profile.address,"display_name":name,"account_created_or_existing":true}),
+            ),
+        ),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"detail":error.to_string()})),
+        ),
+    }
+}
+
+async fn fund_account(
+    State(state): State<Arc<ApiState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<FundAccount>,
+) -> (StatusCode, Json<Value>) {
+    if !operator_authorized(&headers, &state.operator_token) {
+        return unauthorized();
+    }
+    if !alamat_valid(&id) || body.amount <= 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"detail":"alamat tidak valid atau nominal harus positif"})),
+        );
+    }
+    match state.node.ledger().fund_account(&id, body.amount).await {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(json!({"account_id":id,"minted":body.amount})),
+        ),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"detail":"akun belum terdaftar"})),
+        ),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"detail":error.to_string()})),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct FundAccount {
+    amount: i64,
+}
+
 async fn submit(
     State(state): State<Arc<ApiState>>,
     Json(tx): Json<SignedTx>,
@@ -394,4 +582,36 @@ async fn process(
             "menunggu": r.menunggu,
         })),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{verify_profile_signature, SignedProfile};
+    use crate::signatures::get_scheme;
+    use serde_json::json;
+
+    #[test]
+    fn profile_signature_binds_display_name_to_wallet_address() {
+        let scheme = get_scheme("ed25519").unwrap();
+        let seed = "0101010101010101010101010101010101010101010101010101010101010101";
+        let public_key = scheme.public_key_from_private(seed).unwrap();
+        let address = scheme.address(&public_key).unwrap();
+        let name = "Alya";
+        let payload = json!({"address":address,"display_name":name});
+        let mut message = b"MINILEDGER-PROFILE-V1|".to_vec();
+        message.extend(serde_json::to_vec(&payload).unwrap());
+        let signature = scheme.sign(seed, &message).unwrap();
+        let profile = SignedProfile {
+            address: address.clone(),
+            display_name: name.into(),
+            public_key: public_key.clone(),
+            signature: signature.clone(),
+        };
+        assert!(verify_profile_signature(&profile).is_ok());
+        assert!(verify_profile_signature(&SignedProfile {
+            display_name: "Nama lain".into(),
+            ..profile
+        })
+        .is_err());
+    }
 }

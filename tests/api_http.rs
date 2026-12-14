@@ -5,6 +5,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use ledger_in_rust::api::router_with_config;
 use ledger_in_rust::p2p::Node;
+use ledger_in_rust::signatures::{get_scheme, SignatureScheme};
 use serde_json::{json, Value};
 use std::sync::{Arc, MutexGuard};
 use tower::ServiceExt;
@@ -223,4 +224,85 @@ async fn get_akun_tidak_ada_404() {
     let (_g, app) = app().await;
     let (status, _) = ambil(&app, &format!("/accounts/{ALAMAT_B}")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn profil_bertanda_tangan_membuat_akun_nol_dan_bisa_diperbarui() {
+    let (_g, app) = app().await;
+    let scheme = get_scheme("ed25519").unwrap();
+    let seed = "0101010101010101010101010101010101010101010101010101010101010101";
+    let public_key = scheme.public_key_from_private(seed).unwrap();
+    let address = scheme.address(&public_key).unwrap();
+
+    async fn signed_profile(
+        scheme: &dyn SignatureScheme,
+        seed: &str,
+        address: &str,
+        public_key: &str,
+        display_name: &str,
+    ) -> Value {
+        let payload = json!({ "address": address, "display_name": display_name });
+        let mut message = b"MINILEDGER-PROFILE-V1|".to_vec();
+        message.extend(serde_json::to_vec(&payload).unwrap());
+        json!({
+            "address": address,
+            "display_name": display_name,
+            "public_key": public_key,
+            "signature": scheme.sign(seed, &message).unwrap(),
+        })
+    }
+
+    let (status, _) = kirim(
+        &app,
+        "POST",
+        "/profiles",
+        signed_profile(scheme.as_ref(), seed, &address, &public_key, "Alya").await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, profile) = ambil(&app, &format!("/profiles/{address}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(profile["display_name"], "Alya");
+    let (status, account) = ambil(&app, &format!("/accounts/{address}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(account["balance"], 0);
+
+    let (status, _) = kirim(
+        &app,
+        "POST",
+        "/profiles",
+        signed_profile(scheme.as_ref(), seed, &address, &public_key, "Alya Baru").await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, profile) = ambil(&app, &format!("/profiles/{address}")).await;
+    assert_eq!(profile["display_name"], "Alya Baru");
+    let (_, invariant) = ambil(&app, "/invariant").await;
+    assert_eq!(invariant["total_minted"], 0);
+    assert_eq!(invariant["ok"], true);
+}
+
+#[tokio::test]
+async fn menambah_saldo_demo_memerlukan_token_dan_menjaga_invarian() {
+    let (_g, app) = app().await;
+    kirim(
+        &app,
+        "POST",
+        "/accounts",
+        json!({"account_id": ALAMAT_A, "initial_balance": 0}),
+    )
+    .await;
+    let (status, _) = kirim(
+        &app,
+        "POST",
+        &format!("/accounts/{ALAMAT_A}/fund"),
+        json!({"amount": 25}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, account) = ambil(&app, &format!("/accounts/{ALAMAT_A}")).await;
+    assert_eq!(account["balance"], 25);
+    let (_, invariant) = ambil(&app, "/invariant").await;
+    assert_eq!(invariant["total_minted"], 25);
+    assert_eq!(invariant["ok"], true);
 }

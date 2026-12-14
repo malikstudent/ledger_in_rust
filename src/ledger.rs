@@ -31,7 +31,10 @@ impl fmt::Display for ExecError {
             ExecError::TransferKeDiriSendiri => write!(f, "transfer ke diri sendiri"),
             ExecError::NominalTidakValid => write!(f, "nominal harus lebih dari 0"),
             ExecError::NonceTerpakai { nonce } => write!(f, "nonce {nonce} sudah terpakai"),
-            ExecError::NonceTidakBerurutan { diharapkan, diterima } => {
+            ExecError::NonceTidakBerurutan {
+                diharapkan,
+                diterima,
+            } => {
                 write!(f, "nonce harus {diharapkan}, dapat {diterima}")
             }
             ExecError::SaldoKurang { saldo, nominal } => {
@@ -82,6 +85,26 @@ impl Ledger {
             .await?;
 
         tx.commit().await
+    }
+
+    /// Mint demo funds into an existing account, keeping the supply invariant atomic.
+    pub async fn fund_account(&self, id: &str, amount: i64) -> Result<bool, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        let updated = sqlx::query("UPDATE accounts SET balance = balance + $1 WHERE id = $2")
+            .bind(amount)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        if updated.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        sqlx::query("UPDATE minted SET total = total + $1 WHERE id = 1")
+            .bind(amount)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     pub async fn get_balance(&self, id: &str) -> Result<Option<i64>, sqlx::Error> {
@@ -159,7 +182,10 @@ impl Ledger {
             });
         }
         if saldo < tx.amount {
-            return Err(ExecError::SaldoKurang { saldo, nominal: tx.amount });
+            return Err(ExecError::SaldoKurang {
+                saldo,
+                nominal: tx.amount,
+            });
         }
 
         sqlx::query("UPDATE accounts SET balance = balance - $1, nonce = nonce + 1 WHERE id = $2")

@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify};
 
 use crate::auth::verify_tx;
 use crate::chain::{genesis_block, Block, Chain};
@@ -20,7 +20,7 @@ use crate::signatures::SignedTx;
 
 pub const DEFAULT_BLOCK_SIZE: usize = 5;
 pub const PROTOCOL_VERSION: u32 = 1;
-pub const SCHEMA_VERSION: u32 = 6;
+pub const SCHEMA_VERSION: u32 = 7;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
@@ -102,6 +102,7 @@ pub struct Node {
     next_id: AtomicU64,
     /// Menjaga agar proses dan sinkronisasi tidak menulis ke database bersamaan.
     write_lock: AsyncMutex<()>,
+    auto_process: Notify,
 }
 
 fn parse_tx(s: &str) -> Result<SignedTx, sqlx::Error> {
@@ -149,6 +150,7 @@ impl Node {
             conns: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             write_lock: AsyncMutex::new(()),
+            auto_process: Notify::new(),
         }
     }
 
@@ -222,6 +224,7 @@ impl Node {
             conns: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             write_lock: AsyncMutex::new(()),
+            auto_process: Notify::new(),
         })
     }
 
@@ -260,6 +263,10 @@ impl Node {
         self.pending.lock().unwrap().clone()
     }
 
+    pub fn mempool_transactions(&self) -> Vec<SignedTx> {
+        self.mempool.lock().unwrap().all()
+    }
+
     fn transactions_to_share(&self) -> Vec<SignedTx> {
         let mut by_id: std::collections::BTreeMap<String, SignedTx> = self
             .mempool_all()
@@ -296,6 +303,7 @@ impl Node {
         let added = self.admit_tx(tx.clone()).await?;
         if added {
             self.broadcast(Message::Tx { tx }, None);
+            self.auto_process.notify_one();
         }
         Ok(added)
     }
@@ -433,6 +441,10 @@ impl Node {
         let mut report = ProcessReport::default();
         let mut blok_baru: Vec<Block> = Vec::new();
 
+        if let Some(block) = self.finalize_ready_pending().await {
+            blok_baru.push(block);
+        }
+
         loop {
             let mut progress = false;
             let mut kandidat = self.mempool_all();
@@ -499,6 +511,56 @@ impl Node {
 
         report.menunggu = self.mempool_ids();
         report
+    }
+
+    /// Finalize already executed pending transactions when this node now owns
+    /// the proposer turn. This also lets a restarted node finish a full pending
+    /// block without waiting for an unrelated new transaction.
+    async fn finalize_ready_pending(&self) -> Option<Block> {
+        let pending_now = self.pending_transactions();
+        let index = self.chain.lock().unwrap().len() as u64;
+        if pending_now.len() < self.block_size || self.authority.proposer_for(index) != self.node_id
+        {
+            return None;
+        }
+
+        let block = self
+            .chain
+            .lock()
+            .unwrap()
+            .next_block(&self.node_id, pending_now);
+        let mut db = match self.ledger.pool().begin().await {
+            Ok(db) => db,
+            Err(error) => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"level":"error","event":"pending_block_finalize_failed","node":self.node_id,"reason":error.to_string()})
+                );
+                return None;
+            }
+        };
+        let operation = async {
+            sqlx::query("INSERT INTO blocks (idx, previous_hash, proposer, hash, txs) VALUES ($1, $2, $3, $4, $5)")
+                .bind(block.index as i64)
+                .bind(&block.previous_hash)
+                .bind(&block.proposer)
+                .bind(&block.hash)
+                .bind(to_json(&block.txs).map_err(sqlx::Error::Protocol)?)
+                .execute(&mut *db)
+                .await?;
+            sqlx::query("DELETE FROM pending").execute(&mut *db).await?;
+            db.commit().await
+        }.await;
+        if let Err(error) = operation {
+            eprintln!(
+                "{}",
+                serde_json::json!({"level":"error","event":"pending_block_finalize_failed","node":self.node_id,"reason":error.to_string()})
+            );
+            return None;
+        }
+        self.chain.lock().unwrap().push_block(block.clone());
+        self.pending.lock().unwrap().clear();
+        Some(block)
     }
 
     /// Menerapkan rantai dari node lain. Transaksi tereksekusi yang belum masuk blok
@@ -621,6 +683,50 @@ impl Node {
     }
 
     pub async fn run(self: Arc<Self>, listener: TcpListener, peers: Vec<String>) {
+        self.run_network(listener, peers, true).await;
+    }
+
+    /// Jalankan jaringan P2P tanpa worker auto-process untuk tes gossip.
+    /// Jalur produksi tetap menggunakan [`Node::run`].
+    #[doc(hidden)]
+    pub async fn run_without_auto_processing_for_test(
+        self: Arc<Self>,
+        listener: TcpListener,
+        peers: Vec<String>,
+    ) {
+        self.run_network(listener, peers, false).await;
+    }
+
+    async fn run_network(
+        self: Arc<Self>,
+        listener: TcpListener,
+        peers: Vec<String>,
+        auto_process: bool,
+    ) {
+        // Wake once on startup so transactions restored from Postgres are not
+        // left idle after a process restart.
+        if auto_process {
+            if self.mempool_len() > 0 || self.pending_block_len() > 0 {
+                self.auto_process.notify_one();
+            }
+            let processor = self.clone();
+            tokio::spawn(async move {
+                loop {
+                    processor.auto_process.notified().await;
+                    // Gabungkan transaksi yang masuk berdekatan agar block size
+                    // tercapai tanpa meminta operator menekan tombol proses.
+                    tokio::time::sleep(Duration::from_millis(75)).await;
+                    let report = processor.process().await;
+                    for rejected in report.ditolak {
+                        eprintln!(
+                            "{}",
+                            serde_json::json!({"level":"warn","event":"transaction_rejected_during_auto_processing","node":processor.node_id,"tx_id":rejected.tx_id,"reason":rejected.reason})
+                        );
+                    }
+                }
+            });
+        }
+
         let acceptor = self.clone();
         tokio::spawn(async move {
             loop {
@@ -824,6 +930,7 @@ impl Node {
     async fn receive_tx(&self, from: &str, tx: SignedTx) {
         if let Ok(true) = self.admit_tx(tx.clone()).await {
             self.broadcast(Message::Tx { tx }, Some(from));
+            self.auto_process.notify_one();
         }
     }
 

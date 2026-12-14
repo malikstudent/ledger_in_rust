@@ -16,7 +16,7 @@ async fn kosongkan(pool: &PgPool) {
         .run(pool)
         .await
         .expect("migrasi gagal");
-    sqlx::query("TRUNCATE accounts, executed_txs, blocks, mempool, pending")
+    sqlx::query("TRUNCATE profiles, accounts, executed_txs, blocks, mempool, pending")
         .execute(pool)
         .await
         .expect("truncate gagal");
@@ -24,7 +24,7 @@ async fn kosongkan(pool: &PgPool) {
         .execute(pool)
         .await
         .expect("reset minted gagal");
-    sqlx::query("UPDATE schema_info SET version = 6 WHERE id = 1")
+    sqlx::query("UPDATE schema_info SET version = 7 WHERE id = 1")
         .execute(pool)
         .await
         .expect("reset schema_info gagal");

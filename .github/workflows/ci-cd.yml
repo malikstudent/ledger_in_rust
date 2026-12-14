@@ -72,9 +72,6 @@ jobs:
       DATABASE_URL_RS1: ${{ secrets.DATABASE_URL_RS1 }}
       DATABASE_URL_RS2: ${{ secrets.DATABASE_URL_RS2 }}
       DATABASE_URL_RS3: ${{ secrets.DATABASE_URL_RS3 }}
-      POSTGRES_PASSWORD_RS1: ${{ secrets.POSTGRES_PASSWORD_RS1 }}
-      POSTGRES_PASSWORD_RS2: ${{ secrets.POSTGRES_PASSWORD_RS2 }}
-      POSTGRES_PASSWORD_RS3: ${{ secrets.POSTGRES_PASSWORD_RS3 }}
       OPERATOR_TOKEN: ${{ secrets.OPERATOR_TOKEN }}
       TS_OAUTH_CLIENT_ID: ${{ secrets.TS_OAUTH_CLIENT_ID }}
       TS_OAUTH_SECRET: ${{ secrets.TS_OAUTH_SECRET }}
@@ -93,6 +90,32 @@ jobs:
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
           tags: tag:ci
           version: 1.102.3
+      - name: Derive PostgreSQL passwords from node URLs
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from urllib.parse import unquote, urlsplit
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+              for index in range(1, 4):
+                  name = f"DATABASE_URL_RS{index}"
+                  parsed = urlsplit(os.environ[name])
+                  password = unquote(parsed.password or "")
+                  if (
+                      parsed.scheme not in ("postgres", "postgresql")
+                      or parsed.username != "ledger"
+                      or parsed.hostname != f"pg{index}"
+                      or parsed.port != 5432
+                      or parsed.path != "/ledger"
+                      or not re.fullmatch(r"[A-Za-z0-9_-]+", password)
+                  ):
+                      raise SystemExit(
+                          f"{name} must target ledger@pg{index}:5432/ledger "
+                          "and use a URL-safe password (hex is recommended)"
+                      )
+                  env_file.write(f"POSTGRES_PASSWORD_RS{index}={password}\n")
+          PY
       - name: Require deployment secrets
         run: |
           test -n "$DATABASE_URL_RS1"

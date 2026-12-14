@@ -109,8 +109,7 @@ Frontend statis diterbitkan ke Cloudflare Pages. Tiga node dan PostgreSQL berjal
 | Environment secret | Isi |
 | --- | --- |
 | `OPERATOR_TOKEN` | Token acak untuk genesis dan operasi validator staging. Buat dengan `openssl rand -hex 32`. |
-| `DATABASE_URL_RS1`, `DATABASE_URL_RS2`, `DATABASE_URL_RS3` | URL database per node. Host Compose yang benar adalah `pg1`, `pg2`, dan `pg3`. Password URL harus sama dengan secret password node terkait. |
-| `POSTGRES_PASSWORD_RS1`, `POSTGRES_PASSWORD_RS2`, `POSTGRES_PASSWORD_RS3` | Password berbeda untuk masing-masing database. |
+| `DATABASE_URL_RS1`, `DATABASE_URL_RS2`, `DATABASE_URL_RS3` | URL database lengkap dengan password unik per node. Host Compose yang benar adalah `pg1`, `pg2`, dan `pg3`; workflow mengambil password dari URL. |
 | `TS_OAUTH_CLIENT_ID`, `TS_OAUTH_SECRET` | OAuth credential Tailscale untuk menghubungkan runner GitHub sementara ke tailnet. |
 | `DEVSEC_SSH_KEY` | Private SSH key untuk user deploy `ledger_rust`. |
 | `CLOUDFLARE_API_TOKEN` | API token Cloudflare dengan izin Account → Cloudflare Pages → Edit. |
@@ -122,7 +121,7 @@ Secret `CF_ACCESS_CLIENT_ID` dan `CF_ACCESS_CLIENT_SECRET` tidak dipakai oleh ra
 
 ### Membuat secrets dan menghubungkan layanan
 
-1. Buat tiga password berbeda, misalnya dengan menjalankan `openssl rand -hex 24` tiga kali. Simpan ke `POSTGRES_PASSWORD_RS1`, `POSTGRES_PASSWORD_RS2`, dan `POSTGRES_PASSWORD_RS3`. URL database masing-masing harus memakai password yang sesuai: `postgresql://ledger:<password-rs1>@pg1:5432/ledger`, lalu host `pg2` dan `pg3`. Nama host tersebut hanya berlaku di jaringan Compose devsec.
+1. Buat tiga password berbeda, misalnya dengan menjalankan `openssl rand -hex 24` tiga kali, lalu simpan URL lengkap ke `DATABASE_URL_RS1`, `DATABASE_URL_RS2`, dan `DATABASE_URL_RS3`. Contoh bentuk URL pertama: `postgresql://ledger:<password-rs1>@pg1:5432/ledger`; untuk node lainnya gunakan host `pg2` dan `pg3`. Workflow mengambil password dari URL, jadi tidak perlu secret password duplikat. Nama host tersebut hanya berlaku di jaringan Compose devsec.
 2. Di Tailscale Admin Console, buat OAuth client berizin membuat auth keys. Izinkan tag `tag:ci` untuk client itu dan buat ACL agar `tag:ci` dapat SSH ke devsec. Simpan ID dan secret ke `TS_OAUTH_CLIENT_ID` serta `TS_OAUTH_SECRET`. Workflow membuat koneksi tailnet sementara; SSH ke devsec tidak lewat Cloudflare Access.
 3. Buat key deploy: `ssh-keygen -t ed25519 -C ledger-rust-github-deploy -N '' -f ledger_rust_deploy_key`. Pasang public key di `/home/ledger_rust/.ssh/authorized_keys` dan seluruh private key ke `DEVSEC_SSH_KEY`. Key tanpa passphrase dipakai oleh job non-interaktif.
 4. Buat akun server sekali melalui [bootstrap_devsec_ledger_rust.sh](/home/iknowhoami/Project/ledger_in_rust/scripts/bootstrap_devsec_ledger_rust.sh). Skrip menyiapkan user dan group `ledger_rust`, key SSH, serta Docker rootless tanpa menambahkannya ke group `sudo` atau `docker`. File bootstrap dan public key sudah disalin ke devsec; jalankan `sudo bash /tmp/bootstrap_devsec_ledger_rust.sh /tmp/ledger_rust_deploy_key.pub` dari SSH devsec.

@@ -4,8 +4,9 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use ledger_in_rust::api::router_with_config;
+use ledger_in_rust::auth::{confirmation_message, create_signed_tx};
 use ledger_in_rust::p2p::Node;
-use ledger_in_rust::signatures::{get_scheme, SignatureScheme};
+use ledger_in_rust::signatures::{get_scheme, SignatureScheme, SignedTx};
 use serde_json::{json, Value};
 use std::sync::{Arc, MutexGuard};
 use tower::ServiceExt;
@@ -88,6 +89,26 @@ async fn kirim(app: &axum::Router, method: &str, path: &str, body: Value) -> (St
     )
 }
 
+async fn stage_tx(app: &axum::Router, seed: &str, initial_balance: i64) -> SignedTx {
+    let scheme = get_scheme("ed25519").unwrap();
+    let public_key = scheme.public_key_from_private(seed).unwrap();
+    let sender = scheme.address(&public_key).unwrap();
+    for (address, balance) in [(sender.as_str(), initial_balance), (ALAMAT_B, 0)] {
+        let (status, _) = kirim(
+            app,
+            "POST",
+            "/accounts",
+            json!({"account_id":address,"initial_balance":balance}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+    let tx = create_signed_tx("ed25519", seed, ALAMAT_B, 10, 1).unwrap();
+    let (status, _) = kirim(app, "POST", "/tx/stage", serde_json::to_value(&tx).unwrap()).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    tx
+}
+
 #[tokio::test]
 async fn endpoint_operator_menolak_request_tanpa_token() {
     let (_g, app) = app().await;
@@ -113,6 +134,101 @@ async fn endpoint_process_menolak_request_tanpa_token() {
         .unwrap();
     let response = app.oneshot(req).await.unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn konfirmasi_pending_harus_ditandatangani_wallet_pengirim() {
+    let (_g, app) = app().await;
+    let sender_seed = "0101010101010101010101010101010101010101010101010101010101010101";
+    let other_seed = "0202020202020202020202020202020202020202020202020202020202020202";
+    let tx = stage_tx(&app, sender_seed, 100).await;
+    let message = confirmation_message(&tx.tx_id, &tx.sender);
+    let scheme = get_scheme("ed25519").unwrap();
+
+    let (status, _) = kirim(
+        &app,
+        "POST",
+        "/tx/confirm",
+        json!({"tx_id":tx.tx_id,"signature":scheme.sign(other_seed, &message).unwrap()}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (_, transactions) = ambil(&app, "/transactions").await;
+    assert_eq!(
+        transactions["transactions"][0]["status"],
+        "pending_confirmation"
+    );
+
+    let (status, _) = kirim(
+        &app,
+        "POST",
+        "/tx/confirm",
+        json!({"tx_id":tx.tx_id,"signature":scheme.sign(sender_seed, &message).unwrap()}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let (_, transactions) = ambil(&app, "/transactions").await;
+    assert_eq!(
+        transactions["transactions"][0]["status"],
+        "pending_validation"
+    );
+}
+
+#[tokio::test]
+async fn konfirmasi_terikat_ke_tx_id_dan_request_ulang_idempoten() {
+    let (_g, app) = app().await;
+    let sender_seed = "0303030303030303030303030303030303030303030303030303030303030303";
+    let tx = stage_tx(&app, sender_seed, 100).await;
+    let scheme = get_scheme("ed25519").unwrap();
+
+    let wrong_message = confirmation_message("ff".repeat(32).as_str(), &tx.sender);
+    let (status, _) = kirim(
+        &app,
+        "POST",
+        "/tx/confirm",
+        json!({"tx_id":tx.tx_id,"signature":scheme.sign(sender_seed, &wrong_message).unwrap()}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let message = confirmation_message(&tx.tx_id, &tx.sender);
+    let body = json!({"tx_id":tx.tx_id,"signature":scheme.sign(sender_seed, &message).unwrap()});
+    let (status, _) = kirim(&app, "POST", "/tx/confirm", body.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let (status, _) = kirim(
+        &app,
+        "POST",
+        "/tx/confirm",
+        json!({"tx_id":tx.tx_id,"signature":scheme.sign("0505050505050505050505050505050505050505050505050505050505050505", &message).unwrap()}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = kirim(&app, "POST", "/tx/confirm", body).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (_, account) = ambil(&app, &format!("/accounts/{}", tx.sender)).await;
+    assert_eq!(account["balance"], 100);
+}
+
+#[tokio::test]
+async fn konfirmasi_tanpa_tanda_tangan_ditolak() {
+    let (_g, app) = app().await;
+    let sender_seed = "0404040404040404040404040404040404040404040404040404040404040404";
+    let tx = stage_tx(&app, sender_seed, 100).await;
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/tx/confirm")
+        .header("content-type", "application/json")
+        .body(Body::from(json!({"tx_id":tx.tx_id}).to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let (_, transactions) = ambil(&app, "/transactions").await;
+    assert_eq!(
+        transactions["transactions"][0]["status"],
+        "pending_confirmation"
+    );
 }
 
 #[tokio::test]

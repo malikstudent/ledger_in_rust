@@ -10,7 +10,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify};
 
-use crate::auth::verify_tx;
+use crate::auth::{verify_confirmation, verify_tx};
 use crate::chain::{genesis_block, Block, Chain};
 use crate::consensus::Authority;
 use crate::ledger::{AccountState, Ledger};
@@ -88,6 +88,14 @@ pub struct ProcessReport {
     pub dibuang: Vec<String>,
     pub ditolak: Vec<Rejected>,
     pub menunggu: Vec<String>,
+}
+
+#[derive(Debug)]
+pub enum ConfirmError {
+    NotFound,
+    NotPending,
+    InvalidSignature,
+    Database(String),
 }
 
 pub struct Node {
@@ -367,30 +375,47 @@ impl Node {
 
     /// Pengguna mengonfirmasi transaksi yang sebelumnya ditahan. Baru pada tahap
     /// ini transaksi disebarkan ke validator dan boleh dipertimbangkan untuk blok.
-    pub async fn confirm_staged(&self, tx_id: &str) -> Result<bool, String> {
-        let row: Option<(String, bool)> = sqlx::query_as(
-            "UPDATE mempool SET approved = TRUE WHERE tx_id = $1 AND approved = FALSE RETURNING data, approved",
-        )
-        .bind(tx_id)
-        .fetch_optional(self.ledger.pool())
-        .await
-        .map_err(|error| error.to_string())?;
-
-        let Some((data, _)) = row else {
+    pub async fn confirm_staged(
+        &self,
+        tx_id: &str,
+        confirmation_signature: &str,
+    ) -> Result<bool, ConfirmError> {
+        let row: Option<(String, bool)> =
+            sqlx::query_as("SELECT data, approved FROM mempool WHERE tx_id = $1")
+                .bind(tx_id)
+                .fetch_optional(self.ledger.pool())
+                .await
+                .map_err(|error| ConfirmError::Database(error.to_string()))?;
+        let Some((data, approved)) = row else {
+            return Err(ConfirmError::NotFound);
+        };
+        let tx = parse_tx(&data).map_err(|error| ConfirmError::Database(error.to_string()))?;
+        if tx.tx_id != tx_id || verify_confirmation(&tx, confirmation_signature).is_err() {
+            return Err(ConfirmError::InvalidSignature);
+        }
+        if approved {
+            return Ok(false);
+        }
+        let updated =
+            sqlx::query("UPDATE mempool SET approved = TRUE WHERE tx_id = $1 AND approved = FALSE")
+                .bind(tx_id)
+                .execute(self.ledger.pool())
+                .await
+                .map_err(|error| ConfirmError::Database(error.to_string()))?;
+        if updated.rows_affected() == 0 {
             let exists: Option<bool> =
                 sqlx::query_scalar("SELECT approved FROM mempool WHERE tx_id = $1")
                     .bind(tx_id)
                     .fetch_optional(self.ledger.pool())
                     .await
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| ConfirmError::Database(error.to_string()))?;
             return match exists {
                 Some(true) => Ok(false),
-                Some(false) => Err("transaksi tidak dapat dikonfirmasi".into()),
-                None => Err("transaksi pending tidak ditemukan".into()),
+                Some(false) => Err(ConfirmError::NotPending),
+                None => Err(ConfirmError::NotFound),
             };
-        };
+        }
 
-        let tx = parse_tx(&data).map_err(|error| error.to_string())?;
         self.staged.lock().unwrap().remove(tx_id);
         self.broadcast(Message::Tx { tx }, None);
         self.auto_process.notify_one();

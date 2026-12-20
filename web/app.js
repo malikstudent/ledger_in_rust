@@ -205,7 +205,12 @@ async function refreshTransactions() {
         confirmButton.disabled = true;
         confirmButton.textContent = "Memproses konfirmasi…";
         try {
-          await api("rs1/tx/confirm", { method: "POST", body: { tx_id: tx.tx_id } });
+          if (!wallet || wallet.address !== tx.sender) {
+            throw new Error("Wallet aktif bukan pengirim transaksi ini.");
+          }
+          const message = encoder.encode(`MINILEDGER-TX-CONFIRM-V1|${tx.tx_id}|${wallet.address}`);
+          const signature = toHex(new Uint8Array(await crypto.subtle.sign("Ed25519", wallet.privateKey, message)));
+          await api("rs1/tx/confirm", { method: "POST", body: { tx_id: tx.tx_id, signature } });
           byId("transfer-status").textContent = "Konfirmasi diterima. Saldo baru berubah setelah validator memasukkan transaksi ke blok.";
           showError("");
         } catch (error) { showError(error.message); }

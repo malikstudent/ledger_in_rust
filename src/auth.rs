@@ -3,6 +3,7 @@ use crate::signatures::{get_scheme, SigError, SignedTx};
 
 /// Awalan domain. Mencegah tanda tangan dari konteks lain dipakai sebagai tanda tangan transaksi.
 pub const DOMAIN: &[u8] = b"MINILEDGER-TX-V1|";
+pub const CONFIRM_DOMAIN: &[u8] = b"MINILEDGER-TX-CONFIRM-V1|";
 
 pub fn signing_message(sender: &str, receiver: &str, amount: i64, nonce: u64) -> Vec<u8> {
     let mut msg = DOMAIN.to_vec();
@@ -10,11 +11,18 @@ pub fn signing_message(sender: &str, receiver: &str, amount: i64, nonce: u64) ->
     msg
 }
 
+/// Message proving that the wallet which created a transaction approved its release.
+/// The sender is included to bind the approval to one account as well as one tx.
+pub fn confirmation_message(tx_id: &str, sender: &str) -> Vec<u8> {
+    [CONFIRM_DOMAIN, tx_id.as_bytes(), b"|", sender.as_bytes()].concat()
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum AuthError {
     SenderBukanPemilik,
     TxIdTidakCocok,
     TandaTanganTidakValid,
+    TandaTanganKonfirmasiTidakValid,
     Sig(SigError),
 }
 
@@ -24,6 +32,12 @@ impl std::fmt::Display for AuthError {
             AuthError::SenderBukanPemilik => write!(f, "sender bukan alamat dari public_key"),
             AuthError::TxIdTidakCocok => write!(f, "tx_id tidak cocok dengan isi transaksi"),
             AuthError::TandaTanganTidakValid => write!(f, "tanda tangan tidak valid"),
+            AuthError::TandaTanganKonfirmasiTidakValid => {
+                write!(
+                    f,
+                    "tanda tangan konfirmasi tidak valid untuk wallet pengirim"
+                )
+            }
             AuthError::Sig(e) => write!(f, "{e}"),
         }
     }
@@ -76,6 +90,19 @@ pub fn verify_tx(tx: &SignedTx) -> Result<(), AuthError> {
     let msg = signing_message(&tx.sender, &tx.receiver, tx.amount, tx.nonce);
     if !scheme.verify(&tx.public_key, &msg, &tx.signature)? {
         return Err(AuthError::TandaTanganTidakValid);
+    }
+    Ok(())
+}
+
+/// Verifies the separate wallet approval required to release a staged transaction.
+pub fn verify_confirmation(tx: &SignedTx, signature: &str) -> Result<(), AuthError> {
+    let scheme = get_scheme(&tx.scheme)?;
+    if scheme.address(&tx.public_key)? != tx.sender {
+        return Err(AuthError::SenderBukanPemilik);
+    }
+    let message = confirmation_message(&tx.tx_id, &tx.sender);
+    if !scheme.verify(&tx.public_key, &message, signature)? {
+        return Err(AuthError::TandaTanganKonfirmasiTidakValid);
     }
     Ok(())
 }

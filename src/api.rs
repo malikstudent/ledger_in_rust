@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::mempool::AdmissionError;
-use crate::p2p::Node;
+use crate::p2p::{ConfirmError, Node};
 use crate::signatures::{get_scheme, SignedTx};
 
 const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -598,13 +598,18 @@ async fn stage_transaction(
 #[derive(Deserialize)]
 struct ConfirmTransaction {
     tx_id: String,
+    signature: String,
 }
 
 async fn confirm_transaction(
     State(state): State<Arc<ApiState>>,
     Json(body): Json<ConfirmTransaction>,
 ) -> (StatusCode, Json<Value>) {
-    match state.node.confirm_staged(&body.tx_id).await {
+    match state
+        .node
+        .confirm_staged(&body.tx_id, &body.signature)
+        .await
+    {
         Ok(true) => (
             StatusCode::ACCEPTED,
             Json(json!({"tx_id":body.tx_id,"status":"pending_validation"})),
@@ -613,7 +618,28 @@ async fn confirm_transaction(
             StatusCode::OK,
             Json(json!({"tx_id":body.tx_id,"status":"pending_validation"})),
         ),
-        Err(detail) => (StatusCode::NOT_FOUND, Json(json!({"detail":detail}))),
+        Err(ConfirmError::InvalidSignature) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({"detail":"wallet ini tidak berwenang mengonfirmasi transaksi"})),
+        ),
+        Err(ConfirmError::NotFound) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"detail":"transaksi pending tidak ditemukan"})),
+        ),
+        Err(ConfirmError::NotPending) => (
+            StatusCode::CONFLICT,
+            Json(json!({"detail":"transaksi sudah tidak menunggu konfirmasi"})),
+        ),
+        Err(ConfirmError::Database(error)) => {
+            eprintln!(
+                "{}",
+                json!({"level":"error","event":"transaction_confirmation_failed","tx_id":body.tx_id,"reason":error})
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"detail":"konfirmasi transaksi gagal diproses"})),
+            )
+        }
     }
 }
 
